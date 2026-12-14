@@ -1,0 +1,12 @@
+[Unit]
+Description=Satellite Update State Initialization
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/sat-updater init
+RemainAfterExit=yes
+RuntimeDirectory=sat-update
+
+[Install]
+WantedBy=multi-user.target

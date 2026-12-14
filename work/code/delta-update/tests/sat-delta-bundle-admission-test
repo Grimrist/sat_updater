@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+RECEIVER_BIN="${RECEIVER_BIN:-/usr/sbin/sat-delta-bundle-receiver}"
+UPDATER_BIN="${UPDATER_BIN:-/usr/sbin/sat-delta-updater}"
+DELTA_BUILD_BIN="${DELTA_BUILD_BIN:-sat-delta-build.py}"
+DELTA_SENDER_BIN="${DELTA_SENDER_BIN:-host_sat_delta_bundle_send.py}"
+SAT_MANIFEST_VERIFY_BIN="${SAT_MANIFEST_VERIFY_BIN:-sat-manifest-verify}"
+SAT_MANIFEST_SIGN_BIN="${SAT_MANIFEST_SIGN_BIN:-sat-manifest-sign}"
+SAT_MANIFEST_KEYGEN_BIN="${SAT_MANIFEST_KEYGEN_BIN:-sat-manifest-keygen}"
+TMPROOT="${TMPROOT:-/tmp/sat-delta-admission.$$}"
+PORT="${PORT:-$((42000 + ($$ % 1000)))}"
+RECEIVER_PID=""
+
+cleanup() {
+  if [[ -n "$RECEIVER_PID" ]]; then
+    kill "$RECEIVER_PID" >/dev/null 2>&1 || true
+    wait "$RECEIVER_PID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMPROOT"
+}
+trap cleanup EXIT
+
+mkdir -p "$TMPROOT/trusted"
+printf 'alpha\nbravo\ncharlie\n' > "$TMPROOT/base"
+printf 'alpha\nbravo\nDELTA\ncharlie\n' > "$TMPROOT/target"
+
+"$SAT_MANIFEST_KEYGEN_BIN" \
+  "$TMPROOT/admission.private.pem" "$TMPROOT/trusted/admission.pub" >/dev/null
+"$DELTA_BUILD_BIN" \
+  --base "$TMPROOT/base" \
+  --target-payload "$TMPROOT/target" \
+  --bundle-dir "$TMPROOT/bundle" \
+  --update-id admission-test \
+  --version 1.0.0 \
+  --key-id admission \
+  --signing-key "$TMPROOT/admission.private.pem" \
+  --sign-tool "$SAT_MANIFEST_SIGN_BIN" \
+  --compression gzip \
+  --block-size 4 >/dev/null
+
+SAT_TRUSTED_KEY_DIR="$TMPROOT/trusted" \
+SAT_MANIFEST_VERIFY_BIN="$SAT_MANIFEST_VERIFY_BIN" \
+SAT_UPDATER=/bin/true \
+  "$RECEIVER_BIN" \
+    --port "$PORT" \
+    --root "$TMPROOT/network" \
+    --base "$TMPROOT/base" \
+    --delta-updater "$UPDATER_BIN" \
+    --work-dir "$TMPROOT/work" \
+    >"$TMPROOT/receiver.log" 2>&1 &
+RECEIVER_PID=$!
+sleep 0.2
+
+python3 - "$PORT" <<'PY'
+import base64
+import hashlib
+import socket
+import sys
+
+port = int(sys.argv[1])
+data = b"unauthorized"
+packet = (
+    "SATBND/1 FILE unsigned-test patch.sdelta.gz 0 1 "
+    f"{hashlib.sha256(data).hexdigest()} {len(data)} "
+).encode("ascii") + base64.b64encode(data)
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(2.0)
+sock.sendto(packet, ("127.0.0.1", port))
+ack, _ = sock.recvfrom(4096)
+if b" ERR signed delta manifest required" not in ack:
+    raise SystemExit(f"unexpected unauthorized-file ACK: {ack!r}")
+
+status = (
+    "SATBND/1 STATUS unsigned-test patch.sdelta.gz 0 0 "
+    f"{hashlib.sha256(b'').hexdigest()} 0 "
+).encode("ascii")
+sock.sendto(status, ("127.0.0.1", port))
+ack, _ = sock.recvfrom(4096)
+if b" ERR signed delta manifest required" not in ack:
+    raise SystemExit(f"unexpected unauthorized-STATUS ACK: {ack!r}")
+PY
+
+if [[ -e "$TMPROOT/network/unsigned-test" ]]; then
+  echo "unauthorized FILE created spool state" >&2
+  exit 1
+fi
+
+python3 - "$PORT" "$TMPROOT/bundle/manifest" <<'PY'
+import base64
+import hashlib
+import socket
+import sys
+from pathlib import Path
+
+port = int(sys.argv[1])
+manifest = Path(sys.argv[2]).read_bytes()
+bad_signature = b"not-a-valid-signature"
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(2.0)
+
+
+def send(kind: str, name: str, data: bytes) -> bytes:
+    packet = (
+        f"SATBND/1 {kind} admission-test {name} 0 0 "
+        f"{hashlib.sha256(data).hexdigest()} {len(data)} "
+    ).encode("ascii") + base64.b64encode(data)
+    sock.sendto(packet, ("127.0.0.1", port))
+    ack, _ = sock.recvfrom(4096)
+    return ack
+
+
+manifest_ack = send("MANIFEST", "manifest", manifest)
+if b" OK " not in manifest_ack:
+    raise SystemExit(f"unexpected manifest ACK: {manifest_ack!r}")
+signature_ack = send("MANIFEST_SIG", "manifest.sig", bad_signature)
+if b" ERR manifest signature verification failed" not in signature_ack:
+    raise SystemExit(f"unexpected bad-signature ACK: {signature_ack!r}")
+PY
+
+if [[ -e "$TMPROOT/network/admission-test/authorized" ]]; then
+  echo "invalid signature authorized a bundle" >&2
+  exit 1
+fi
+
+"$DELTA_SENDER_BIN" \
+  --bundle-dir "$TMPROOT/bundle" \
+  --dest 127.0.0.1 \
+  --port "$PORT" \
+  --chunk-size 16 \
+  --rate-bps 0 \
+  --timeout 2 \
+  --retries 3 \
+  --stop-after-chunks 4 \
+  --metrics-json "$TMPROOT/partial.json" >/dev/null
+
+test -f "$TMPROOT/network/admission-test/authorized"
+test ! -f "$TMPROOT/network/admission-test/applied"
+cmp "$TMPROOT/bundle/manifest" \
+  "$TMPROOT/network/admission-test/bundle/manifest"
+
+chunk_to_remove=""
+for candidate in "$TMPROOT/network/admission-test/chunks"/*/*.part; do
+  chunk_to_remove="$candidate"
+  break
+done
+test -n "$chunk_to_remove"
+printf 'corrupted\n' > "$chunk_to_remove"
+
+"$DELTA_SENDER_BIN" \
+  --bundle-dir "$TMPROOT/bundle" \
+  --dest 127.0.0.1 \
+  --port "$PORT" \
+  --chunk-size 16 \
+  --rate-bps 0 \
+  --timeout 2 \
+  --retries 3 \
+  --metrics-json "$TMPROOT/resumed.json" >/dev/null
+
+python3 - "$TMPROOT/partial.json" "$TMPROOT/resumed.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+partial = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+resumed = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+assert partial["stopped_early"] is True, partial
+assert partial["chunks_sent"] == 4, partial
+assert resumed["resumed_chunks"] == 3, resumed
+assert resumed["chunks_sent"] == resumed["chunks"] - 2 - 3, resumed
+assert resumed["status_queries"] >= 4, resumed
+PY
+
+test -f "$TMPROOT/network/admission-test/applied"
+
+echo "PASS: signed delta admission and interrupted-session selective resume"

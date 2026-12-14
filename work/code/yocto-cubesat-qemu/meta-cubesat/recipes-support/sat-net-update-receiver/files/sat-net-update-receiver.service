@@ -1,0 +1,13 @@
+[Unit]
+Description=CubeSat UDP update receiver bridge
+After=sat-updater.service network.target
+Requires=sat-updater.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/sat-net-update-receiver --port 40500 --root /var/spool/sat-updater/network
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

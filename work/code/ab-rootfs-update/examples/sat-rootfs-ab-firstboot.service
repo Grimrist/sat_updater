@@ -1,0 +1,14 @@
+[Unit]
+Description=Validate pending A/B rootfs candidate
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/sat-rootfs-ab
+ExecStart=/usr/bin/sat-rootfs-ab-firstboot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

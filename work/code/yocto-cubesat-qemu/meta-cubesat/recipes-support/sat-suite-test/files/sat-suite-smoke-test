@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+#
+# One-shot smoke test for the CubeSat QEMU update suite.
+#
+# It tests:
+#   - sat-updater init and watchdog-visible state markers
+#   - direct update receive/validate/stage
+#   - chunked update receive/finalize/validate/stage
+#   - differential update reconstruct/validate/stage
+#   - A/B rootfs install, mark-good, anti-downgrade, and rollback metadata
+#   - satellite-uplink-tc qdisc apply/status/stop
+#   - process-level firmware handoff concept using a tiny candidate script
+#
+# The test writes under /tmp and uses unique update ids. It does not open
+# /dev/watchdog, because doing that during a smoke test can intentionally reset
+# the VM if the watchdog is not fed.
+
+set -euo pipefail
+
+TEST_ROOT="${TEST_ROOT:-/tmp/sat-suite-smoke.$$}"
+STATE_DIR="$TEST_ROOT/run"
+DATA_DIR="$TEST_ROOT/lib"
+INCOMING_DIR="$TEST_ROOT/spool"
+INSTALL_ROOT="$TEST_ROOT/opt/sat-firmware"
+IFACE="${IFACE:-auto}"
+KEY_ID="${SAT_MANIFEST_KEY_ID:-smoke-test}"
+TRUSTED_KEY_DIR="$TEST_ROOT/trusted.d"
+SIGNING_KEY="$TEST_ROOT/${KEY_ID}.private.pem"
+
+pass_count=0
+skip_count=0
+fail_count=0
+
+log() {
+  printf '\n== %s ==\n' "$*"
+}
+
+debug() {
+  printf '[debug] %s\n' "$*"
+}
+
+pass() {
+  pass_count=$((pass_count + 1))
+  printf 'PASS: %s\n' "$*"
+}
+
+skip() {
+  skip_count=$((skip_count + 1))
+  printf 'SKIP: %s\n' "$*"
+}
+
+fail() {
+  fail_count=$((fail_count + 1))
+  printf 'FAIL: %s\n' "$*" >&2
+}
+
+cleanup() {
+  if [[ -n "${SELECTED_IFACE:-}" ]]; then
+    satellite-uplink-tc "$SELECTED_IFACE" stop >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${CANDIDATE_PID:-}" ]]; then
+    kill "$CANDIDATE_PID" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    fail "missing command: $1"
+    return 1
+  }
+}
+
+sha256_of() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+size_of() {
+  wc -c < "$1" | tr -d ' '
+}
+
+make_manifest() {
+  local update_id="$1"
+  local version="$2"
+  local payload_file="$3"
+  local chunks="${4:-1}"
+  local manifest="$5"
+
+  {
+    printf 'UPDATE_ID=%s\n' "$update_id"
+    printf 'VERSION=%s\n' "$version"
+    printf 'PAYLOAD=payload.tar\n'
+    printf 'SHA256=%s\n' "$(sha256_of "$payload_file")"
+    printf 'SIZE=%s\n' "$(size_of "$payload_file")"
+    printf 'TARGET=qemux86-64\n'
+    printf 'SECURITY_VERSION=1\n'
+    printf 'CHUNKS=%s\n' "$chunks"
+    printf 'KEY_ID=%s\n' "$KEY_ID"
+    printf 'SIGNATURE_ALG=ed25519\n'
+  } > "$manifest"
+  sat-manifest-sign --private-key "$SIGNING_KEY" "$manifest" "$manifest.sig" >/dev/null
+}
+
+run_updater() {
+  STATE_DIR="$STATE_DIR" DATA_DIR="$DATA_DIR" INCOMING_DIR="$INCOMING_DIR" \
+    SAT_TRUSTED_KEY_DIR="$TRUSTED_KEY_DIR" sat-updater "$@"
+}
+
+setup_signature_keys() {
+  mkdir -p "$TRUSTED_KEY_DIR"
+  sat-manifest-keygen "$SIGNING_KEY" "$TRUSTED_KEY_DIR/${KEY_ID}.pub" >/dev/null
+  debug "signature_key_id=$KEY_ID"
+  debug "trusted_key_dir=$TRUSTED_KEY_DIR"
+}
+
+select_iface() {
+  if [[ "$IFACE" != "auto" ]]; then
+    SELECTED_IFACE="$IFACE"
+    return 0
+  fi
+
+  SELECTED_IFACE="$(ip -o link show |
+    awk -F': ' '$2 != "lo" && $2 !~ /^sit0/ {print $2; exit}' |
+    cut -d@ -f1)"
+
+  [[ -n "$SELECTED_IFACE" ]]
+}
+
+test_commands() {
+  log "Checking Commands"
+  require_cmd sat-updater
+  require_cmd sat-delta-updater
+  require_cmd sat-delta-bundle-receiver
+  require_cmd sat-delta-update-smoke-test
+  require_cmd firmware-handoff
+  require_cmd sat-rootfs-ab
+  require_cmd sat-rootfs-ab-smoke-test
+  require_cmd satellite-uplink-tc
+  require_cmd sat-update-watchdog
+  require_cmd sat-manifest-keygen
+  require_cmd sat-manifest-sign
+  require_cmd sat-manifest-verify
+  require_cmd ip
+  require_cmd tc
+  pass "required commands are present"
+}
+
+test_watchdog_state_contract() {
+  log "Testing Watchdog State Contract"
+  mkdir -p "$STATE_DIR"
+  run_updater init
+  touch "$STATE_DIR/obc_heartbeat" "$STATE_DIR/telemetry_heartbeat"
+  debug "state_dir=$STATE_DIR"
+  debug "phase=$(cat "$STATE_DIR/phase")"
+  debug "updater_ready_mtime=$(stat -c %y "$STATE_DIR/updater_ready" 2>/dev/null || stat -f %Sm "$STATE_DIR/updater_ready")"
+
+  [[ -f "$STATE_DIR/updater_ready" ]] || {
+    fail "updater_ready marker was not created"
+    return 1
+  }
+  [[ "$(cat "$STATE_DIR/phase")" == "normal" ]] || {
+    fail "phase is not normal after init"
+    return 1
+  }
+
+  pass "updater created watchdog-visible readiness and phase markers"
+
+  if [[ -e /dev/watchdog || -e /dev/watchdog0 ]]; then
+    pass "watchdog device exists, but smoke test did not open it"
+  else
+    skip "no /dev/watchdog device exposed in this QEMU boot"
+  fi
+}
+
+test_direct_update() {
+  local id payload manifest current_payload
+
+  log "Testing Direct Update Receive"
+  id="direct-$(date +%s)-$$"
+  payload="$TEST_ROOT/direct-payload.tar"
+  manifest="$TEST_ROOT/direct.manifest"
+  printf 'direct update payload %s\n' "$id" > "$payload"
+  make_manifest "$id" "1.0.0" "$payload" 1 "$manifest"
+  debug "direct_update_id=$id"
+  debug "direct_payload=$payload"
+  debug "direct_payload_size_bytes=$(size_of "$payload")"
+  debug "direct_payload_sha256=$(sha256_of "$payload")"
+  debug "direct_manifest:"
+  sed 's/^/[manifest] /' "$manifest"
+
+  run_updater receive "$payload" "$manifest"
+  run_updater validate current
+
+  current_payload="$DATA_DIR/staged/current/payload"
+  cmp "$payload" "$current_payload"
+  grep -q "STATE=staged" "$DATA_DIR/state"
+  debug "staged_payload=$current_payload"
+  debug "staged_payload_size_bytes=$(size_of "$current_payload")"
+  debug "staged_payload_sha256=$(sha256_of "$current_payload")"
+
+  pass "direct update validated and staged at $DATA_DIR/staged/current"
+}
+
+test_chunked_update() {
+  local id chunk0 chunk1 assembled manifest sha0 sha1 current_payload
+
+  log "Testing Chunked Update Receive"
+  id="chunked-$(date +%s)-$$"
+  chunk0="$TEST_ROOT/chunk0"
+  chunk1="$TEST_ROOT/chunk1"
+  assembled="$TEST_ROOT/chunked-payload.tar"
+  manifest="$TEST_ROOT/chunked.manifest"
+
+  printf 'chunk zero for %s\n' "$id" > "$chunk0"
+  printf 'chunk one for %s\n' "$id" > "$chunk1"
+  cat "$chunk0" "$chunk1" > "$assembled"
+  sha0="$(sha256_of "$chunk0")"
+  sha1="$(sha256_of "$chunk1")"
+  make_manifest "$id" "1.0.1" "$assembled" 2 "$manifest"
+  debug "chunked_update_id=$id"
+  debug "chunk0_size_bytes=$(size_of "$chunk0") chunk0_sha256=$sha0"
+  debug "chunk1_size_bytes=$(size_of "$chunk1") chunk1_sha256=$sha1"
+  debug "assembled_expected_size_bytes=$(size_of "$assembled")"
+  debug "assembled_expected_sha256=$(sha256_of "$assembled")"
+  debug "chunked_manifest:"
+  sed 's/^/[manifest] /' "$manifest"
+
+  run_updater receive-chunk "$id" 0 2 "$sha0" "$chunk0"
+  run_updater receive-chunk "$id" 1 2 "$sha1" "$chunk1"
+  run_updater finalize "$manifest"
+  run_updater validate current
+
+  current_payload="$DATA_DIR/staged/current/payload"
+  cmp "$assembled" "$current_payload"
+  debug "chunked_staged_payload=$current_payload"
+  debug "chunked_staged_size_bytes=$(size_of "$current_payload")"
+  debug "chunked_staged_sha256=$(sha256_of "$current_payload")"
+
+  pass "chunked update assembled, validated, and staged"
+}
+
+test_delta_update() {
+  log "Testing Differential Update"
+
+  TMPROOT="$TEST_ROOT/delta-smoke" \
+    STATE_DIR="$TEST_ROOT/delta-smoke/run" \
+    DATA_DIR="$TEST_ROOT/delta-smoke/lib" \
+    INCOMING_DIR="$TEST_ROOT/delta-smoke/spool" \
+    sat-delta-update-smoke-test
+
+  pass "delta update reconstructed, validated, and staged"
+}
+
+test_rootfs_ab_update() {
+  log "Testing A/B Rootfs Update"
+
+  sat-rootfs-ab-smoke-test
+
+  pass "A/B rootfs installer armed, promoted, rejected downgrade, and rolled back"
+}
+
+test_uplink_tc() {
+  log "Testing Uplink Traffic Control"
+
+  if ! select_iface; then
+    skip "no non-loopback interface found"
+    return 0
+  fi
+
+  if ! modprobe sch_tbf >/dev/null 2>&1 || ! modprobe sch_netem >/dev/null 2>&1; then
+    skip "sch_tbf or sch_netem kernel module not available"
+    return 0
+  fi
+
+  debug "selected_iface=$SELECTED_IFACE"
+  RATE=96kbit satellite-uplink-tc "$SELECTED_IFACE" pass
+  debug "tc status after pass profile:"
+  tc -s qdisc show dev "$SELECTED_IFACE" | sed 's/^/[tc] /'
+  tc -s qdisc show dev "$SELECTED_IFACE" | grep -Eq 'tbf|netem'
+  satellite-uplink-tc "$SELECTED_IFACE" stop >/dev/null
+
+  pass "tc uplink profile applied and removed on $SELECTED_IFACE"
+}
+
+test_firmware_handoff_concept() {
+  local version_dir current_link candidate ready_pipe
+
+  log "Testing Firmware Handoff Concept"
+
+  mkdir -p "$INSTALL_ROOT/versions"
+  version_dir="$INSTALL_ROOT/versions/demo-handoff"
+  current_link="$INSTALL_ROOT/current"
+  candidate="$version_dir/firmware"
+  ready_pipe="$TEST_ROOT/ready.pipe"
+
+  mkdir -p "$version_dir"
+  cat > "$candidate" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+fd=-1
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --health-fd) fd="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [[ "$fd" -ge 0 ]]; then
+  printf 'READY\n' >&"$fd"
+fi
+while true; do sleep 1; done
+EOF
+  chmod +x "$candidate"
+
+  mkfifo "$ready_pipe"
+  debug "candidate=$candidate"
+  debug "ready_pipe=$ready_pipe"
+  "$candidate" --health-fd 3 3>"$ready_pipe" &
+  CANDIDATE_PID="$!"
+  debug "candidate_pid=$CANDIDATE_PID"
+
+  if read -r -t 5 line < "$ready_pipe" && [[ "$line" == "READY" ]]; then
+    debug "candidate_readiness=$line"
+    ln -sfn "$version_dir" "$current_link.tmp"
+    mv -f "$current_link.tmp" "$current_link"
+    [[ "$(readlink "$current_link")" == "$version_dir" ]]
+    pass "candidate reported READY and current symlink switched atomically"
+  else
+    fail "candidate did not report READY"
+    return 1
+  fi
+}
+
+main() {
+  mkdir -p "$TEST_ROOT"
+  printf 'sat-suite smoke test root: %s\n' "$TEST_ROOT"
+
+  test_commands
+  setup_signature_keys
+  test_watchdog_state_contract
+  test_direct_update
+  test_chunked_update
+  test_delta_update
+  test_rootfs_ab_update
+  test_uplink_tc
+  test_firmware_handoff_concept
+
+  printf '\nSummary: %d passed, %d skipped, %d failed\n' "$pass_count" "$skip_count" "$fail_count"
+  [[ "$fail_count" -eq 0 ]]
+}
+
+main "$@"

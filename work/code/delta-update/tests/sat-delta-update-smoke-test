@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+#
+# Smoke test for sat-delta-updater using a hand-written patch bundle.
+
+set -euo pipefail
+
+UPDATER_BIN="${UPDATER_BIN:-/usr/sbin/sat-delta-updater}"
+SAT_UPDATER_BIN="${SAT_UPDATER_BIN:-/usr/sbin/sat-updater}"
+SAT_MANIFEST_VERIFY_BIN="${SAT_MANIFEST_VERIFY_BIN:-sat-manifest-verify}"
+SAT_MANIFEST_SIGN_BIN="${SAT_MANIFEST_SIGN_BIN:-sat-manifest-sign}"
+SAT_MANIFEST_KEYGEN_BIN="${SAT_MANIFEST_KEYGEN_BIN:-sat-manifest-keygen}"
+TMPROOT="${TMPROOT:-/tmp/sat-delta-update-smoke.$$}"
+STATE_DIR="$TMPROOT/run"
+DATA_DIR="$TMPROOT/lib"
+INCOMING_DIR="$TMPROOT/spool"
+WORK_DIR="$TMPROOT/work"
+KEY_ID="${SAT_MANIFEST_KEY_ID:-delta-smoke}"
+TRUSTED_KEY_DIR="$TMPROOT/trusted.d"
+SIGNING_KEY="$TMPROOT/${KEY_ID}.private.pem"
+
+sha256_of() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+size_of() {
+  wc -c < "$1" | tr -d ' '
+}
+
+cleanup() {
+  rm -rf "$TMPROOT"
+}
+trap cleanup EXIT
+
+make_payload_manifest() {
+  local update_id="$1"
+  local payload="$2"
+  local manifest="$3"
+
+  {
+    printf 'UPDATE_ID=%s\n' "$update_id"
+    printf 'VERSION=1.0.0\n'
+    printf 'PAYLOAD=payload\n'
+    printf 'SHA256=%s\n' "$(sha256_of "$payload")"
+    printf 'SIZE=%s\n' "$(size_of "$payload")"
+    printf 'TARGET=qemux86-64\n'
+    printf 'SECURITY_VERSION=1\n'
+    printf 'CHUNKS=1\n'
+    printf 'KEY_ID=%s\n' "$KEY_ID"
+    printf 'SIGNATURE_ALG=ed25519\n'
+  } > "$manifest"
+  "$SAT_MANIFEST_SIGN_BIN" --private-key "$SIGNING_KEY" "$manifest" "$manifest.sig" >/dev/null
+}
+
+make_delta_manifest() {
+  local update_id="$1"
+  local bundle="$2"
+  local base="$3"
+  local target="$4"
+
+  {
+    printf 'DELTA_FORMAT=SATDELTA1\n'
+    printf 'UPDATE_ID=%s\n' "$update_id"
+    printf 'VERSION=1.0.0\n'
+    printf 'PATCH=patch.sdelta\n'
+    printf 'COMPRESSION=none\n'
+    printf 'PATCH_SIZE=%s\n' "$(size_of "$bundle/patch.sdelta")"
+    printf 'PATCH_SHA256=%s\n' "$(sha256_of "$bundle/patch.sdelta")"
+    printf 'PATCH_DECODED_SIZE=%s\n' "$(size_of "$bundle/patch.sdelta")"
+    printf 'PATCH_DECODED_SHA256=%s\n' "$(sha256_of "$bundle/patch.sdelta")"
+    printf 'BASE_SHA256=%s\n' "$(sha256_of "$base")"
+    printf 'BASE_SIZE=%s\n' "$(size_of "$base")"
+    printf 'RESULT_SHA256=%s\n' "$(sha256_of "$target")"
+    printf 'RESULT_SIZE=%s\n' "$(size_of "$target")"
+    printf 'PAYLOAD_MANIFEST=payload.manifest\n'
+    printf 'PAYLOAD_MANIFEST_SIZE=%s\n' "$(size_of "$bundle/payload.manifest")"
+    printf 'PAYLOAD_MANIFEST_SHA256=%s\n' "$(sha256_of "$bundle/payload.manifest")"
+    printf 'KEY_ID=%s\n' "$KEY_ID"
+    printf 'SIGNATURE_ALG=ed25519\n'
+  } > "$bundle/manifest"
+  "$SAT_MANIFEST_SIGN_BIN" --private-key "$SIGNING_KEY" \
+    "$bundle/manifest" "$bundle/manifest.sig" >/dev/null
+}
+
+setup_signature_keys() {
+  mkdir -p "$TRUSTED_KEY_DIR"
+  "$SAT_MANIFEST_KEYGEN_BIN" "$SIGNING_KEY" "$TRUSTED_KEY_DIR/${KEY_ID}.pub" >/dev/null
+}
+
+main() {
+  local update_id base target bundle staged_payload
+
+  command -v "$UPDATER_BIN" >/dev/null 2>&1 || {
+    echo "missing $UPDATER_BIN" >&2
+    return 1
+  }
+  command -v "$SAT_UPDATER_BIN" >/dev/null 2>&1 || {
+    echo "missing $SAT_UPDATER_BIN" >&2
+    return 1
+  }
+
+  mkdir -p "$TMPROOT"
+  setup_signature_keys
+  update_id="delta-smoke-$(date +%s)-$$"
+  base="$TMPROOT/base.payload"
+  target="$TMPROOT/target.payload"
+  bundle="$TMPROOT/bundle"
+  mkdir -p "$bundle"
+
+  printf 'alpha\nbravo\ncharlie\n' > "$base"
+  printf 'alpha\nbravo\nDELTA\ncharlie\n' > "$target"
+
+  {
+    printf 'SATDELTA1\n'
+    printf 'COPY 0 12\n'
+    printf 'DATA 6\n'
+    printf 'DELTA\n'
+    printf '\n'
+    printf 'COPY 12 8\n'
+    printf 'END\n'
+  } > "$bundle/patch.sdelta"
+
+  make_payload_manifest "$update_id" "$target" "$bundle/payload.manifest"
+  make_delta_manifest "$update_id" "$bundle" "$base" "$target"
+
+  SAT_TRUSTED_KEY_DIR="$TRUSTED_KEY_DIR" \
+    SAT_MANIFEST_VERIFY_BIN="$SAT_MANIFEST_VERIFY_BIN" \
+    "$UPDATER_BIN" inspect "$bundle" --base "$base" --work-dir "$WORK_DIR"
+  STATE_DIR="$STATE_DIR" DATA_DIR="$DATA_DIR" INCOMING_DIR="$INCOMING_DIR" \
+    SAT_TRUSTED_KEY_DIR="$TRUSTED_KEY_DIR" \
+    SAT_MANIFEST_VERIFY_BIN="$SAT_MANIFEST_VERIFY_BIN" \
+    "$UPDATER_BIN" apply "$bundle" \
+      --base "$base" \
+      --work-dir "$WORK_DIR" \
+      --sat-updater "$SAT_UPDATER_BIN"
+
+  staged_payload="$DATA_DIR/staged/current/payload"
+  cmp "$target" "$staged_payload"
+  grep -q 'STATE=staged' "$DATA_DIR/state"
+
+  cp "$bundle/patch.sdelta" "$bundle/patch.sdelta.good"
+  printf 'corrupt patch\n' > "$bundle/patch.sdelta"
+  if SAT_TRUSTED_KEY_DIR="$TRUSTED_KEY_DIR" \
+      SAT_MANIFEST_VERIFY_BIN="$SAT_MANIFEST_VERIFY_BIN" \
+      "$UPDATER_BIN" inspect "$bundle" --base "$base" --work-dir "$WORK_DIR" \
+      >/dev/null 2>&1; then
+    echo "tampered patch unexpectedly passed inspect" >&2
+    return 1
+  fi
+  mv "$bundle/patch.sdelta.good" "$bundle/patch.sdelta"
+
+  {
+    printf 'SATDELTA1\n'
+    printf 'COPY 0 12\n'
+    printf 'END\n'
+  } > "$bundle/patch.sdelta"
+  make_delta_manifest "$update_id" "$bundle" "$base" "$target"
+  if STATE_DIR="$STATE_DIR" DATA_DIR="$DATA_DIR" INCOMING_DIR="$INCOMING_DIR" \
+      SAT_TRUSTED_KEY_DIR="$TRUSTED_KEY_DIR" \
+      SAT_MANIFEST_VERIFY_BIN="$SAT_MANIFEST_VERIFY_BIN" \
+      "$UPDATER_BIN" apply "$bundle" --base "$base" --work-dir "$WORK_DIR" \
+      --sat-updater "$SAT_UPDATER_BIN" >/dev/null 2>&1; then
+    echo "short reconstruction unexpectedly succeeded" >&2
+    return 1
+  fi
+  if find "$WORK_DIR" -mindepth 1 -print -quit | grep -q .; then
+    echo "failed reconstruction left work artifacts" >&2
+    return 1
+  fi
+
+  echo "PASS: delta update authentication, reconstruction, cleanup, and staging"
+}
+
+main "$@"

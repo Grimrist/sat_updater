@@ -1,0 +1,14 @@
+# Example A/B rootfs slot map.
+#
+# In smoke tests these may be regular files. In a QEMU or hardware target they
+# should point at inactive/active rootfs partitions.
+
+SLOT_A=/dev/mmcblk0p2
+SLOT_B=/dev/mmcblk0p3
+
+# Optional values written to U-Boot env as sat_slot_a_root/sat_slot_b_root.
+# Use stable identifiers on real targets instead of mutable /dev names.
+SLOT_A_ROOT=PARTUUID=<slot-a-partuuid>
+SLOT_B_ROOT=PARTUUID=<slot-b-partuuid>
+
+INITIAL_ACTIVE_SLOT=A

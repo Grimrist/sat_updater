@@ -1,0 +1,675 @@
+#!/usr/bin/env bash
+#
+# A/B root filesystem installer and boot-state prototype.
+#
+# This consumes a rootfs image staged by sat-updater, writes it into the
+# inactive slot, and records bootloader-style metadata in an atomic key file.
+# The slot paths may be block devices in QEMU/flight-like tests or regular
+# files in smoke tests.
+
+set -euo pipefail
+
+STATE_DIR="${STATE_DIR:-/var/lib/sat-rootfs-ab}"
+SLOTS_FILE="${SLOTS_FILE:-/etc/sat-rootfs-ab/slots.conf}"
+BOOT_STATE="${BOOT_STATE:-$STATE_DIR/boot-state}"
+STAGED_DIR="${STAGED_DIR:-/var/lib/sat-updater/staged/current}"
+MAX_ATTEMPTS="${MAX_ATTEMPTS:-3}"
+BOOT_BACKEND="${BOOT_BACKEND:-file}"
+FW_PRINTENV="${FW_PRINTENV:-fw_printenv}"
+FW_SETENV="${FW_SETENV:-fw_setenv}"
+FW_ENV_CONFIG="${FW_ENV_CONFIG:-}"
+ALLOW_DOWNGRADE=0
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  sat-rootfs-ab inspect [--staged-dir DIR]
+  sat-rootfs-ab install [--staged-dir DIR] [--slots-file FILE] [--state-dir DIR]
+                         [--boot-state FILE] [--max-attempts N]
+                         [--boot-backend file|uboot-env]
+                         [--fw-printenv PATH] [--fw-setenv PATH]
+                         [--fw-env-config FILE] [--allow-downgrade]
+  sat-rootfs-ab mark-good [--state-dir DIR] [--boot-state FILE] [backend options]
+  sat-rootfs-ab rollback [--state-dir DIR] [--boot-state FILE] [backend options]
+  sat-rootfs-ab status [--state-dir DIR] [--boot-state FILE] [backend options]
+  sat-rootfs-ab reset [--state-dir DIR] [--boot-state FILE] [backend options]
+
+Staged manifest fields:
+  UPDATE_ID=<id>
+  VERSION=<version>
+  PAYLOAD=<payload file name>
+  SHA256=<64 hex chars>
+  SIZE=<bytes>
+  TARGET=<target>
+  SECURITY_VERSION=<monotonic integer>
+  INSTALL_KIND=rootfs        # optional, but rejected if set to another value
+
+Slot config format:
+  SLOT_A=/dev/mmcblk0p2
+  SLOT_B=/dev/mmcblk0p3
+  SLOT_A_ROOT=PARTUUID=<slot-a-partuuid>  # optional, defaults to SLOT_A
+  SLOT_B_ROOT=PARTUUID=<slot-b-partuuid>  # optional, defaults to SLOT_B
+  INITIAL_ACTIVE_SLOT=A      # optional, defaults to A
+EOF
+}
+
+now_utc() {
+  date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+log_info() {
+  printf '[%s] sat-rootfs-ab: %s\n' "$(now_utc)" "$*"
+}
+
+die() {
+  echo "sat-rootfs-ab: $*" >&2
+  write_state "failed" "$*" "${CURRENT_UPDATE_ID:-}" || true
+  exit 1
+}
+
+ensure_state_dir() {
+  mkdir -p "$STATE_DIR"
+}
+
+ensure_boot_state_dir() {
+  mkdir -p "$(dirname "$BOOT_STATE")"
+}
+
+write_state() {
+  local state="$1"
+  local message="${2:-}"
+  local update_id="${3:-}"
+  local path="$STATE_DIR/state"
+
+  ensure_state_dir
+  ensure_boot_state_dir
+  {
+    printf 'STATE=%s\n' "$state"
+    printf 'MESSAGE=%s\n' "$message"
+    printf 'UPDATE_ID=%s\n' "$update_id"
+    printf 'UPDATED_AT=%s\n' "$(now_utc)"
+  } > "$path.tmp.$$"
+  mv "$path.tmp.$$" "$path"
+}
+
+manifest_get() {
+  local key="$1"
+  local file="$2"
+  awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$file"
+}
+
+state_get() {
+  local key="$1"
+  local default="${2:-}"
+
+  if [[ "$BOOT_BACKEND" == "uboot-env" ]]; then
+    boot_env_get "$key" "$default"
+  elif [[ -f "$BOOT_STATE" ]]; then
+    awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; found=1; exit} END {exit found ? 0 : 1}' "$BOOT_STATE" ||
+      printf '%s\n' "$default"
+  else
+    printf '%s\n' "$default"
+  fi
+}
+
+env_name_for_key() {
+  case "$1" in
+    STATE) printf 'sat_ab_state\n' ;;
+    ACTIVE_SLOT) printf 'sat_active_slot\n' ;;
+    GOOD_SLOT) printf 'sat_good_slot\n' ;;
+    BOOT_SLOT) printf 'sat_boot_slot\n' ;;
+    PENDING_SLOT) printf 'sat_pending_slot\n' ;;
+    PREVIOUS_SLOT) printf 'sat_previous_slot\n' ;;
+    ATTEMPTS_REMAINING) printf 'sat_attempts_remaining\n' ;;
+    ACTIVE_UPDATE_ID) printf 'sat_active_update_id\n' ;;
+    ACTIVE_VERSION) printf 'sat_active_version\n' ;;
+    ACTIVE_SECURITY_VERSION) printf 'sat_active_security_version\n' ;;
+    PENDING_UPDATE_ID) printf 'sat_pending_update_id\n' ;;
+    PENDING_VERSION) printf 'sat_pending_version\n' ;;
+    PENDING_SECURITY_VERSION) printf 'sat_pending_security_version\n' ;;
+    SLOT_A_ROOT) printf 'sat_slot_a_root\n' ;;
+    SLOT_B_ROOT) printf 'sat_slot_b_root\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+fw_printenv_cmd() {
+  if [[ -n "$FW_ENV_CONFIG" ]]; then
+    "$FW_PRINTENV" -c "$FW_ENV_CONFIG" "$@"
+  else
+    "$FW_PRINTENV" "$@"
+  fi
+}
+
+fw_setenv_cmd() {
+  if [[ -n "$FW_ENV_CONFIG" ]]; then
+    "$FW_SETENV" -c "$FW_ENV_CONFIG" "$@"
+  else
+    "$FW_SETENV" "$@"
+  fi
+}
+
+boot_env_get() {
+  local key="$1"
+  local default="$2"
+  local env_name
+
+  env_name="$(env_name_for_key "$key")" || {
+    printf '%s\n' "$default"
+    return 0
+  }
+  fw_printenv_cmd -n "$env_name" 2>/dev/null || printf '%s\n' "$default"
+}
+
+boot_env_set() {
+  local name="$1"
+  local value="${2:-}"
+
+  if [[ -n "$value" ]]; then
+    fw_setenv_cmd "$name" "$value"
+  else
+    fw_setenv_cmd "$name"
+  fi
+}
+
+boot_backend_validate() {
+  case "$BOOT_BACKEND" in
+    file) ;;
+    uboot-env)
+      command -v "$FW_PRINTENV" >/dev/null 2>&1 ||
+        die "fw_printenv not found: $FW_PRINTENV"
+      command -v "$FW_SETENV" >/dev/null 2>&1 ||
+        die "fw_setenv not found: $FW_SETENV"
+      ;;
+    *) die "unsupported boot backend: $BOOT_BACKEND" ;;
+  esac
+}
+
+boot_backend_write_state() {
+  local state="$1"
+  local active_slot="$2"
+  local good_slot="$3"
+  local boot_slot="$4"
+  local pending_slot="$5"
+  local previous_slot="$6"
+  local attempts="$7"
+  local active_update_id="$8"
+  local active_version="$9"
+  local active_security_version="${10}"
+  local pending_update_id="${11}"
+  local pending_version="${12}"
+  local pending_security_version="${13}"
+
+  [[ "$BOOT_BACKEND" == "uboot-env" ]] || return 0
+  boot_backend_validate
+  boot_env_set sat_ab_state "$state"
+  boot_env_set sat_active_slot "$active_slot"
+  boot_env_set sat_good_slot "$good_slot"
+  boot_env_set sat_boot_slot "$boot_slot"
+  boot_env_set sat_pending_slot "$pending_slot"
+  boot_env_set sat_previous_slot "$previous_slot"
+  boot_env_set sat_attempts_remaining "$attempts"
+  boot_env_set sat_active_update_id "$active_update_id"
+  boot_env_set sat_active_version "$active_version"
+  boot_env_set sat_active_security_version "$active_security_version"
+  boot_env_set sat_pending_update_id "$pending_update_id"
+  boot_env_set sat_pending_version "$pending_version"
+  boot_env_set sat_pending_security_version "$pending_security_version"
+}
+
+boot_backend_reset() {
+  local names=(
+    sat_ab_state
+    sat_active_slot
+    sat_good_slot
+    sat_boot_slot
+    sat_pending_slot
+    sat_previous_slot
+    sat_attempts_remaining
+    sat_active_update_id
+    sat_active_version
+    sat_active_security_version
+    sat_pending_update_id
+    sat_pending_version
+    sat_pending_security_version
+    sat_slot_a_root
+    sat_slot_b_root
+  )
+
+  [[ "$BOOT_BACKEND" == "uboot-env" ]] || return 0
+  boot_backend_validate
+  for name in "${names[@]}"; do
+    boot_env_set "$name" ""
+  done
+}
+
+valid_id() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+valid_sha256() {
+  [[ "${1:-}" =~ ^[A-Fa-f0-9]{64}$ ]]
+}
+
+valid_uint() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+valid_slot() {
+  [[ "${1:-}" == "A" || "${1:-}" == "B" ]]
+}
+
+slot_path() {
+  local slot="$1"
+
+  case "$slot" in
+    A) printf '%s\n' "$SLOT_A" ;;
+    B) printf '%s\n' "$SLOT_B" ;;
+    *) die "invalid slot: $slot" ;;
+  esac
+}
+
+inactive_slot_for() {
+  case "$1" in
+    A) printf 'B\n' ;;
+    B) printf 'A\n' ;;
+    *) die "invalid active slot: $1" ;;
+  esac
+}
+
+file_size() {
+  wc -c < "$1" | tr -d ' '
+}
+
+file_sha256() {
+  sha256sum "$1" | awk '{print tolower($1)}'
+}
+
+hash_prefix() {
+  local path="$1"
+  local size="$2"
+
+  head -c "$size" "$path" | sha256sum | awk '{print tolower($1)}'
+}
+
+parse_common_opts() {
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --staged-dir)
+        STAGED_DIR="${2:-}"; shift 2 ;;
+      --slots-file)
+        SLOTS_FILE="${2:-}"; shift 2 ;;
+      --state-dir)
+        STATE_DIR="${2:-}"; BOOT_STATE="$STATE_DIR/boot-state"; shift 2 ;;
+      --boot-state)
+        BOOT_STATE="${2:-}"; shift 2 ;;
+      --max-attempts)
+        MAX_ATTEMPTS="${2:-}"; shift 2 ;;
+      --boot-backend)
+        BOOT_BACKEND="${2:-}"; shift 2 ;;
+      --fw-printenv)
+        FW_PRINTENV="${2:-}"; shift 2 ;;
+      --fw-setenv)
+        FW_SETENV="${2:-}"; shift 2 ;;
+      --fw-env-config)
+        FW_ENV_CONFIG="${2:-}"; shift 2 ;;
+      --allow-downgrade)
+        ALLOW_DOWNGRADE=1; shift ;;
+      *)
+        usage; exit 2 ;;
+    esac
+  done
+}
+
+load_slots() {
+  [[ -f "$SLOTS_FILE" ]] || die "slots file not found: $SLOTS_FILE"
+
+  # shellcheck disable=SC1090
+  . "$SLOTS_FILE"
+
+  [[ -n "${SLOT_A:-}" ]] || die "slots file missing SLOT_A"
+  [[ -n "${SLOT_B:-}" ]] || die "slots file missing SLOT_B"
+  SLOT_A_ROOT="${SLOT_A_ROOT:-$SLOT_A}"
+  SLOT_B_ROOT="${SLOT_B_ROOT:-$SLOT_B}"
+  INITIAL_ACTIVE_SLOT="${INITIAL_ACTIVE_SLOT:-A}"
+  valid_slot "$INITIAL_ACTIVE_SLOT" || die "invalid INITIAL_ACTIVE_SLOT: $INITIAL_ACTIVE_SLOT"
+}
+
+boot_backend_write_slots() {
+  [[ "$BOOT_BACKEND" == "uboot-env" ]] || return 0
+  boot_backend_validate
+  boot_env_set sat_slot_a_root "$SLOT_A_ROOT"
+  boot_env_set sat_slot_b_root "$SLOT_B_ROOT"
+}
+
+load_manifest() {
+  MANIFEST="$STAGED_DIR/manifest"
+  [[ -f "$MANIFEST" ]] || die "staged manifest not found: $MANIFEST"
+
+  UPDATE_ID="$(manifest_get UPDATE_ID "$MANIFEST")"
+  VERSION="$(manifest_get VERSION "$MANIFEST")"
+  PAYLOAD_NAME="$(manifest_get PAYLOAD "$MANIFEST")"
+  SHA256="$(manifest_get SHA256 "$MANIFEST" | tr 'A-F' 'a-f')"
+  SIZE="$(manifest_get SIZE "$MANIFEST")"
+  TARGET="$(manifest_get TARGET "$MANIFEST")"
+  SECURITY_VERSION="$(manifest_get SECURITY_VERSION "$MANIFEST")"
+  INSTALL_KIND="$(manifest_get INSTALL_KIND "$MANIFEST")"
+  PAYLOAD_PATH="$STAGED_DIR/payload"
+  CURRENT_UPDATE_ID="$UPDATE_ID"
+
+  valid_id "$UPDATE_ID" || die "manifest missing or invalid UPDATE_ID"
+  [[ -n "$VERSION" ]] || die "manifest missing VERSION"
+  valid_id "$PAYLOAD_NAME" || die "manifest missing or invalid PAYLOAD"
+  valid_sha256 "$SHA256" || die "manifest missing or invalid SHA256"
+  valid_uint "$SIZE" || die "manifest missing or invalid SIZE"
+  [[ -n "$TARGET" ]] || die "manifest missing TARGET"
+  [[ -z "$SECURITY_VERSION" || "$SECURITY_VERSION" =~ ^[0-9]+$ ]] ||
+    die "manifest has invalid SECURITY_VERSION"
+  [[ -z "$INSTALL_KIND" || "$INSTALL_KIND" == "rootfs" ]] ||
+    die "manifest INSTALL_KIND is not rootfs: $INSTALL_KIND"
+  [[ -f "$PAYLOAD_PATH" ]] || die "staged payload not found: $PAYLOAD_PATH"
+}
+
+validate_payload() {
+  local actual_size actual_sha
+
+  actual_size="$(file_size "$PAYLOAD_PATH")"
+  [[ "$actual_size" == "$SIZE" ]] ||
+    die "payload size mismatch: expected $SIZE got $actual_size"
+  actual_sha="$(file_sha256 "$PAYLOAD_PATH")"
+  [[ "$actual_sha" == "$SHA256" ]] ||
+    die "payload sha256 mismatch: expected $SHA256 got $actual_sha"
+}
+
+write_boot_state() {
+  local state="$1"
+  local active_slot="$2"
+  local good_slot="$3"
+  local boot_slot="$4"
+  local pending_slot="$5"
+  local previous_slot="$6"
+  local attempts="$7"
+  local active_update_id="$8"
+  local active_version="$9"
+  local active_security_version="${10}"
+  local pending_update_id="${11}"
+  local pending_version="${12}"
+  local pending_security_version="${13}"
+  local message="${14}"
+
+  ensure_state_dir
+  ensure_boot_state_dir
+  {
+    printf 'STATE=%s\n' "$state"
+    printf 'MESSAGE=%s\n' "$message"
+    printf 'ACTIVE_SLOT=%s\n' "$active_slot"
+    printf 'GOOD_SLOT=%s\n' "$good_slot"
+    printf 'BOOT_SLOT=%s\n' "$boot_slot"
+    printf 'PENDING_SLOT=%s\n' "$pending_slot"
+    printf 'PREVIOUS_SLOT=%s\n' "$previous_slot"
+    printf 'ATTEMPTS_REMAINING=%s\n' "$attempts"
+    printf 'ACTIVE_UPDATE_ID=%s\n' "$active_update_id"
+    printf 'ACTIVE_VERSION=%s\n' "$active_version"
+    printf 'ACTIVE_SECURITY_VERSION=%s\n' "$active_security_version"
+    printf 'PENDING_UPDATE_ID=%s\n' "$pending_update_id"
+    printf 'PENDING_VERSION=%s\n' "$pending_version"
+    printf 'PENDING_SECURITY_VERSION=%s\n' "$pending_security_version"
+    printf 'UPDATED_AT=%s\n' "$(now_utc)"
+  } > "$BOOT_STATE.tmp.$$"
+  mv "$BOOT_STATE.tmp.$$" "$BOOT_STATE"
+  boot_backend_write_state \
+    "$state" \
+    "$active_slot" \
+    "$good_slot" \
+    "$boot_slot" \
+    "$pending_slot" \
+    "$previous_slot" \
+    "$attempts" \
+    "$active_update_id" \
+    "$active_version" \
+    "$active_security_version" \
+    "$pending_update_id" \
+    "$pending_version" \
+    "$pending_security_version"
+}
+
+verify_written_slot() {
+  local slot_path="$1"
+  local actual_sha
+
+  actual_sha="$(hash_prefix "$slot_path" "$SIZE")"
+  [[ "$actual_sha" == "$SHA256" ]] ||
+    die "slot verify mismatch: expected $SHA256 got $actual_sha"
+}
+
+copy_payload_to_slot() {
+  local slot_path="$1"
+
+  if [[ -b "$slot_path" ]]; then
+    dd if="$PAYLOAD_PATH" of="$slot_path" bs=4M conv=fsync status=none
+  else
+    mkdir -p "$(dirname "$slot_path")"
+    cp "$PAYLOAD_PATH" "$slot_path.tmp.$$"
+    sync "$slot_path.tmp.$$" 2>/dev/null || true
+    mv "$slot_path.tmp.$$" "$slot_path"
+  fi
+}
+
+cmd_inspect() {
+  parse_common_opts "$@"
+  load_manifest
+  validate_payload
+  {
+    printf 'UPDATE_ID=%s\n' "$UPDATE_ID"
+    printf 'VERSION=%s\n' "$VERSION"
+    printf 'TARGET=%s\n' "$TARGET"
+    printf 'SECURITY_VERSION=%s\n' "${SECURITY_VERSION:-0}"
+    printf 'SIZE=%s\n' "$SIZE"
+    printf 'SHA256=%s\n' "$SHA256"
+    printf 'INSTALL_KIND=%s\n' "${INSTALL_KIND:-rootfs}"
+    printf 'STAGED_DIR=%s\n' "$STAGED_DIR"
+    printf 'PAYLOAD_STATUS=valid\n'
+  }
+}
+
+cmd_install() {
+  local active_slot good_slot inactive_slot slot_path current_security pending_security
+  local active_update active_version
+
+  parse_common_opts "$@"
+  boot_backend_validate
+  valid_uint "$MAX_ATTEMPTS" || die "invalid max attempts: $MAX_ATTEMPTS"
+  [[ "$MAX_ATTEMPTS" -gt 0 ]] || die "max attempts must be greater than zero"
+  load_slots
+  boot_backend_write_slots
+  load_manifest
+
+  write_state "verifying" "checking staged rootfs payload" "$UPDATE_ID"
+  validate_payload
+
+  active_slot="$(state_get ACTIVE_SLOT "$INITIAL_ACTIVE_SLOT")"
+  good_slot="$(state_get GOOD_SLOT "$active_slot")"
+  valid_slot "$active_slot" || die "boot state has invalid ACTIVE_SLOT"
+  valid_slot "$good_slot" || die "boot state has invalid GOOD_SLOT"
+  inactive_slot="$(inactive_slot_for "$active_slot")"
+  slot_path="$(slot_path "$inactive_slot")"
+  current_security="$(state_get ACTIVE_SECURITY_VERSION 0)"
+  pending_security="$(state_get PENDING_SECURITY_VERSION 0)"
+  pending_security="${pending_security:-0}"
+  active_update="$(state_get ACTIVE_UPDATE_ID "")"
+  active_version="$(state_get ACTIVE_VERSION "")"
+  SECURITY_VERSION="${SECURITY_VERSION:-0}"
+
+  valid_uint "$current_security" || die "boot state has invalid ACTIVE_SECURITY_VERSION"
+  valid_uint "$pending_security" || die "boot state has invalid PENDING_SECURITY_VERSION"
+  if [[ "$pending_security" -gt "$current_security" ]]; then
+    current_security="$pending_security"
+  fi
+  if [[ "$ALLOW_DOWNGRADE" -eq 0 && "$SECURITY_VERSION" -lt "$current_security" ]]; then
+    die "refusing downgrade: candidate SECURITY_VERSION=$SECURITY_VERSION current=$current_security"
+  fi
+
+  write_state "installing" "writing rootfs to inactive slot $inactive_slot" "$UPDATE_ID"
+  log_info "installing update_id=$UPDATE_ID inactive_slot=$inactive_slot slot_path=$slot_path"
+  copy_payload_to_slot "$slot_path"
+
+  write_state "verifying" "verifying inactive slot $inactive_slot" "$UPDATE_ID"
+  verify_written_slot "$slot_path"
+
+  write_state "armed" "candidate slot $inactive_slot will boot with $MAX_ATTEMPTS attempts" "$UPDATE_ID"
+  write_boot_state \
+    "pending" \
+    "$active_slot" \
+    "$good_slot" \
+    "$inactive_slot" \
+    "$inactive_slot" \
+    "$active_slot" \
+    "$MAX_ATTEMPTS" \
+    "$active_update" \
+    "$active_version" \
+    "$current_security" \
+    "$UPDATE_ID" \
+    "$VERSION" \
+    "$SECURITY_VERSION" \
+    "candidate slot armed"
+
+  printf 'installed rootfs update %s into slot %s\n' "$UPDATE_ID" "$inactive_slot"
+  printf 'boot state: %s\n' "$BOOT_STATE"
+}
+
+cmd_mark_good() {
+  local pending_slot previous_slot pending_update pending_version pending_security
+
+  parse_common_opts "$@"
+  pending_slot="$(state_get PENDING_SLOT "")"
+  pending_update="$(state_get PENDING_UPDATE_ID "")"
+  pending_version="$(state_get PENDING_VERSION "")"
+  pending_security="$(state_get PENDING_SECURITY_VERSION 0)"
+  previous_slot="$(state_get PREVIOUS_SLOT "")"
+
+  valid_slot "$pending_slot" || die "no pending slot to mark good"
+  valid_slot "$previous_slot" || die "boot state has invalid PREVIOUS_SLOT"
+
+  write_boot_state \
+    "active" \
+    "$pending_slot" \
+    "$pending_slot" \
+    "$pending_slot" \
+    "" \
+    "$previous_slot" \
+    "0" \
+    "$pending_update" \
+    "$pending_version" \
+    "$pending_security" \
+    "" \
+    "" \
+    "" \
+    "candidate marked good"
+  write_state "active" "slot $pending_slot marked good" "$pending_update"
+  printf 'marked slot %s good for update %s\n' "$pending_slot" "$pending_update"
+}
+
+cmd_rollback() {
+  local active_slot good_slot previous_slot active_update active_version active_security
+  local pending_slot pending_update pending_version pending_security
+
+  parse_common_opts "$@"
+  active_slot="$(state_get ACTIVE_SLOT A)"
+  good_slot="$(state_get GOOD_SLOT "$active_slot")"
+  previous_slot="$(state_get PREVIOUS_SLOT "$good_slot")"
+  active_update="$(state_get ACTIVE_UPDATE_ID "")"
+  active_version="$(state_get ACTIVE_VERSION "")"
+  active_security="$(state_get ACTIVE_SECURITY_VERSION 0)"
+  pending_slot="$(state_get PENDING_SLOT "")"
+  pending_update="$(state_get PENDING_UPDATE_ID "")"
+  pending_version="$(state_get PENDING_VERSION "")"
+  pending_security="$(state_get PENDING_SECURITY_VERSION "")"
+
+  valid_slot "$good_slot" || die "boot state has invalid GOOD_SLOT"
+  valid_slot "$previous_slot" || die "boot state has invalid PREVIOUS_SLOT"
+
+  write_boot_state \
+    "rolled_back" \
+    "$good_slot" \
+    "$good_slot" \
+    "$good_slot" \
+    "" \
+    "$pending_slot" \
+    "0" \
+    "$active_update" \
+    "$active_version" \
+    "$active_security" \
+    "$pending_update" \
+    "$pending_version" \
+    "$pending_security" \
+    "rolled back to last good slot"
+  write_state "rolled_back" "boot slot reset to $good_slot" "$pending_update"
+  printf 'rolled back boot slot to %s\n' "$good_slot"
+}
+
+cmd_status() {
+  local keys key
+
+  parse_common_opts "$@"
+
+  if [[ "$BOOT_BACKEND" == "uboot-env" ]]; then
+    keys=(
+      STATE
+      ACTIVE_SLOT
+      GOOD_SLOT
+      BOOT_SLOT
+      PENDING_SLOT
+      PREVIOUS_SLOT
+      ATTEMPTS_REMAINING
+      ACTIVE_UPDATE_ID
+      ACTIVE_VERSION
+      ACTIVE_SECURITY_VERSION
+      PENDING_UPDATE_ID
+      PENDING_VERSION
+      PENDING_SECURITY_VERSION
+      SLOT_A_ROOT
+      SLOT_B_ROOT
+    )
+    for key in "${keys[@]}"; do
+      printf '%s=%s\n' "$key" "$(state_get "$key" "")"
+    done
+    printf 'BOOT_BACKEND=%s\n' "$BOOT_BACKEND"
+    printf 'BOOT_STATE=%s\n' "$BOOT_STATE"
+    if [[ -n "$FW_ENV_CONFIG" ]]; then
+      printf 'FW_ENV_CONFIG=%s\n' "$FW_ENV_CONFIG"
+    fi
+  elif [[ -f "$BOOT_STATE" ]]; then
+    cat "$BOOT_STATE"
+  else
+    printf 'STATE=unknown\n'
+    printf 'BOOT_STATE=%s\n' "$BOOT_STATE"
+  fi
+}
+
+cmd_reset() {
+  parse_common_opts "$@"
+  boot_backend_reset
+  ensure_state_dir
+  ensure_boot_state_dir
+  rm -f "$BOOT_STATE"
+  write_state "idle" "manual reset" ""
+  echo "sat-rootfs-ab state reset to idle"
+}
+
+main() {
+  local cmd="${1:-}"
+  shift || true
+
+  case "$cmd" in
+    inspect) cmd_inspect "$@" ;;
+    install) cmd_install "$@" ;;
+    mark-good) cmd_mark_good "$@" ;;
+    rollback) cmd_rollback "$@" ;;
+    status) cmd_status "$@" ;;
+    reset) cmd_reset "$@" ;;
+    ""|help|--help|-h) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,511 @@
+#!/usr/bin/env bash
+#
+# Minimal update receiver/state machine for QEMU CubeSat payload testing.
+#
+# It validates payload integrity and stages accepted updates at:
+#   /var/lib/sat-updater/staged/current/
+#
+# This intentionally stops before A/B boot activation. Later integration can add
+# a bootloader hook after the "staged" state.
+
+set -euo pipefail
+
+STATE_DIR="${STATE_DIR:-/run/sat-update}"
+DATA_DIR="${DATA_DIR:-/var/lib/sat-updater}"
+INCOMING_DIR="${INCOMING_DIR:-/var/spool/sat-updater/incoming}"
+STAGED_DIR="${STAGED_DIR:-$DATA_DIR/staged}"
+CURRENT_LINK="$STAGED_DIR/current"
+STATE_FILE="$DATA_DIR/state"
+LOCK_DIR="$STATE_DIR/updater.lock"
+SAT_SIGNATURE_MODE="${SAT_SIGNATURE_MODE:-required}"
+SAT_MANIFEST_VERIFY_BIN="${SAT_MANIFEST_VERIFY_BIN:-sat-manifest-verify}"
+
+now_utc() {
+  date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+log_info() {
+  printf '[%s] sat-updater: %s\n' "$(now_utc)" "$*"
+}
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  sat-updater init
+  sat-updater receive <payload-file> <manifest-file>
+  sat-updater receive-chunk <update-id> <index> <total> <chunk-sha256> <chunk-file>
+  sat-updater finalize <manifest-file>
+  sat-updater validate [current|update-id]
+  sat-updater status
+  sat-updater reset
+
+Manifest format:
+  UPDATE_ID=demo-001
+  VERSION=1.0.0
+  PAYLOAD=payload.tar
+  SHA256=<64 lowercase/uppercase hex chars>
+  SIZE=<bytes>
+  TARGET=qemux86-64
+  SECURITY_VERSION=1
+  CHUNKS=4
+  KEY_ID=mission-test
+  SIGNATURE_ALG=ed25519
+
+Detached signature:
+  <manifest-file>.sig
+EOF
+}
+
+die() {
+  echo "sat-updater: $*" >&2
+  write_state "failed" "$*"
+  exit 1
+}
+
+ensure_dirs() {
+  mkdir -p "$STATE_DIR" "$DATA_DIR" "$INCOMING_DIR" "$STAGED_DIR"
+}
+
+acquire_lock() {
+  ensure_dirs
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    sleep 1
+  done
+  trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+}
+
+phase() {
+  ensure_dirs
+  printf '%s\n' "$1" > "$STATE_DIR/phase"
+}
+
+write_state() {
+  local state="$1"
+  local message="${2:-}"
+  ensure_dirs
+  {
+    printf 'STATE=%s\n' "$state"
+    printf 'MESSAGE=%s\n' "$message"
+    printf 'UPDATED_AT=%s\n' "$(now_utc)"
+  } > "$STATE_FILE.tmp"
+  mv "$STATE_FILE.tmp" "$STATE_FILE"
+  log_info "state=$state message=\"$message\""
+}
+
+mark_ready() {
+  ensure_dirs
+  touch "$STATE_DIR/updater_ready"
+}
+
+manifest_get() {
+  local key="$1"
+  local file="$2"
+  awk -F= -v key="$key" '$1 == key {sub(/^[^=]*=/, ""); print; exit}' "$file"
+}
+
+valid_id() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+valid_payload_name() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+valid_sha256() {
+  [[ "$1" =~ ^[A-Fa-f0-9]{64}$ ]]
+}
+
+valid_uint() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+verify_manifest_signature() {
+  local manifest="$1"
+  local sig="${manifest}.sig"
+
+  case "$SAT_SIGNATURE_MODE" in
+    disabled)
+      log_info "manifest signature verification disabled manifest=$manifest"
+      return 0
+      ;;
+    optional|required)
+      ;;
+    *)
+      die "invalid SAT_SIGNATURE_MODE=$SAT_SIGNATURE_MODE"
+      ;;
+  esac
+
+  if [[ ! -f "$sig" ]]; then
+    if [[ "$SAT_SIGNATURE_MODE" == "optional" ]]; then
+      log_info "manifest signature missing but optional manifest=$manifest"
+      return 0
+    fi
+    die "manifest signature not found: $sig"
+  fi
+
+  log_info "verifying manifest signature manifest=$manifest signature=$sig"
+  "$SAT_MANIFEST_VERIFY_BIN" "$manifest" "$sig" >/dev/null ||
+    die "manifest signature verification failed: $manifest"
+  log_info "manifest signature ok manifest=$manifest signature=$sig"
+}
+
+validate_manifest() {
+  local manifest="$1"
+  local update_id version payload sha size target security_version chunks key_id sig_alg
+  local signature_fields_required=0
+
+  [[ -f "$manifest" ]] || die "manifest not found: $manifest"
+  case "$SAT_SIGNATURE_MODE" in
+    required)
+      signature_fields_required=1
+      ;;
+    optional)
+      [[ -f "${manifest}.sig" ]] && signature_fields_required=1
+      ;;
+    disabled)
+      ;;
+    *)
+      die "invalid SAT_SIGNATURE_MODE=$SAT_SIGNATURE_MODE"
+      ;;
+  esac
+
+  update_id="$(manifest_get UPDATE_ID "$manifest")"
+  version="$(manifest_get VERSION "$manifest")"
+  payload="$(manifest_get PAYLOAD "$manifest")"
+  sha="$(manifest_get SHA256 "$manifest")"
+  size="$(manifest_get SIZE "$manifest")"
+  target="$(manifest_get TARGET "$manifest")"
+  security_version="$(manifest_get SECURITY_VERSION "$manifest")"
+  chunks="$(manifest_get CHUNKS "$manifest")"
+  key_id="$(manifest_get KEY_ID "$manifest")"
+  sig_alg="$(manifest_get SIGNATURE_ALG "$manifest")"
+
+  [[ -n "$update_id" ]] || die "manifest missing UPDATE_ID"
+  [[ -n "$version" ]] || die "manifest missing VERSION"
+  [[ -n "$payload" ]] || die "manifest missing PAYLOAD"
+  [[ -n "$sha" ]] || die "manifest missing SHA256"
+  [[ -n "$size" ]] || die "manifest missing SIZE"
+  [[ -n "$target" ]] || die "manifest missing TARGET"
+  if [[ "$signature_fields_required" -eq 1 || -n "$key_id" || -n "$sig_alg" ]]; then
+    [[ -n "$key_id" ]] || die "manifest missing KEY_ID"
+    [[ -n "$sig_alg" ]] || die "manifest missing SIGNATURE_ALG"
+  fi
+
+  valid_id "$update_id" || die "invalid UPDATE_ID: $update_id"
+  valid_payload_name "$payload" || die "invalid PAYLOAD: $payload"
+  valid_sha256 "$sha" || die "invalid SHA256"
+  valid_uint "$size" || die "invalid SIZE: $size"
+  if [[ "$signature_fields_required" -eq 1 || -n "$key_id" || -n "$sig_alg" ]]; then
+    valid_id "$key_id" || die "invalid KEY_ID: $key_id"
+    [[ "$sig_alg" == "ed25519" ]] || die "unsupported SIGNATURE_ALG: $sig_alg"
+  fi
+
+  if [[ -n "$(manifest_get SECURITY_VERSION "$manifest")" ]] &&
+     ! valid_uint "$(manifest_get SECURITY_VERSION "$manifest")"; then
+    die "invalid SECURITY_VERSION"
+  fi
+  if [[ -n "$(manifest_get CHUNKS "$manifest")" ]] &&
+     ! valid_uint "$(manifest_get CHUNKS "$manifest")"; then
+    die "invalid CHUNKS"
+  fi
+
+  log_info "manifest ok update_id=$update_id version=$version target=$target size_bytes=$size sha256=$sha security_version=${security_version:-unset} chunks=${chunks:-unset} key_id=$key_id signature_alg=$sig_alg"
+}
+
+file_size() {
+  wc -c < "$1" | tr -d ' '
+}
+
+file_sha256() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+validate_payload_against_manifest() {
+  local payload_file="$1"
+  local manifest="$2"
+  local expected_size expected_sha actual_size actual_sha
+
+  log_info "validating payload=$payload_file manifest=$manifest"
+  validate_manifest "$manifest"
+  verify_manifest_signature "$manifest"
+  [[ -f "$payload_file" ]] || die "payload not found: $payload_file"
+
+  expected_size="$(manifest_get SIZE "$manifest")"
+  expected_sha="$(manifest_get SHA256 "$manifest" | tr 'A-F' 'a-f')"
+  actual_size="$(file_size "$payload_file")"
+  log_info "size check payload=$payload_file expected_bytes=$expected_size actual_bytes=$actual_size"
+  actual_sha="$(file_sha256 "$payload_file")"
+  log_info "sha256 check payload=$payload_file expected=$expected_sha actual=$actual_sha"
+
+  [[ "$actual_size" == "$expected_size" ]] ||
+    die "payload size mismatch: expected $expected_size got $actual_size"
+  [[ "$actual_sha" == "$expected_sha" ]] ||
+    die "payload sha256 mismatch: expected $expected_sha got $actual_sha"
+  log_info "payload integrity ok payload=$payload_file bytes=$actual_size sha256=$actual_sha"
+}
+
+stage_payload() {
+  local payload_file="$1"
+  local manifest="$2"
+  local update_id version security_version key_id sig_alg stage_tmp final_dir
+  local expected_size expected_sha existing_size existing_sha
+  local expected_manifest_sha existing_manifest_sha
+
+  update_id="$(manifest_get UPDATE_ID "$manifest")"
+  version="$(manifest_get VERSION "$manifest")"
+  security_version="$(manifest_get SECURITY_VERSION "$manifest")"
+  key_id="$(manifest_get KEY_ID "$manifest")"
+  sig_alg="$(manifest_get SIGNATURE_ALG "$manifest")"
+  final_dir="$STAGED_DIR/$update_id"
+  stage_tmp="$STAGED_DIR/.$update_id.tmp.$$"
+
+  if [[ -d "$final_dir" ]]; then
+    expected_size="$(manifest_get SIZE "$manifest")"
+    expected_sha="$(manifest_get SHA256 "$manifest" | tr 'A-F' 'a-f')"
+    [[ -f "$final_dir/payload" && -f "$final_dir/manifest" ]] ||
+      die "staged update exists without payload or manifest: $update_id"
+    existing_size="$(file_size "$final_dir/payload")"
+    existing_sha="$(file_sha256 "$final_dir/payload")"
+    expected_manifest_sha="$(file_sha256 "$manifest")"
+    existing_manifest_sha="$(file_sha256 "$final_dir/manifest")"
+    if [[ "$existing_size" == "$expected_size" &&
+          "$existing_sha" == "$expected_sha" &&
+          "$existing_manifest_sha" == "$expected_manifest_sha" ]]; then
+      ln -sfn "$final_dir" "$CURRENT_LINK"
+      write_state "staged" "update $update_id already staged"
+      phase "normal"
+      log_info "idempotent staging success update_id=$update_id final_dir=$final_dir"
+      echo "staged update already complete: $update_id"
+      return 0
+    fi
+    die "staged update id collision with different payload: $update_id"
+  fi
+  [[ ! -e "$final_dir" ]] || die "staged update path is not a directory: $update_id"
+
+  mkdir -p "$stage_tmp"
+  cp "$payload_file" "$stage_tmp/payload"
+  cp "$manifest" "$stage_tmp/manifest"
+  if [[ -f "${manifest}.sig" ]]; then
+    cp "${manifest}.sig" "$stage_tmp/manifest.sig"
+  fi
+  {
+    printf 'UPDATE_ID=%s\n' "$update_id"
+    printf 'VERSION=%s\n' "$version"
+    printf 'SECURITY_VERSION=%s\n' "${security_version:-0}"
+    printf 'KEY_ID=%s\n' "${key_id:-unset}"
+    printf 'SIGNATURE_ALG=%s\n' "${sig_alg:-unset}"
+    printf 'PAYLOAD_SIZE=%s\n' "$(file_size "$payload_file")"
+    printf 'PAYLOAD_SHA256=%s\n' "$(file_sha256 "$payload_file")"
+    printf 'STAGED_AT=%s\n' "$(now_utc)"
+  } > "$stage_tmp/metadata"
+  log_info "copied validated payload update_id=$update_id bytes=$(file_size "$payload_file") stage_tmp=$stage_tmp"
+  sync "$stage_tmp" 2>/dev/null || true
+
+  mv "$stage_tmp" "$final_dir"
+  ln -sfn "$final_dir" "$CURRENT_LINK"
+  write_state "staged" "update $update_id staged"
+  phase "normal"
+  log_info "staged update_id=$update_id final_dir=$final_dir current_link=$CURRENT_LINK"
+  echo "staged update $update_id at $final_dir"
+  echo "current staged update: $CURRENT_LINK"
+}
+
+cmd_init() {
+  ensure_dirs
+  mark_ready
+  [[ -f "$STATE_FILE" ]] || write_state "idle" "updater initialized"
+  phase "normal"
+  log_info "initialized state_dir=$STATE_DIR data_dir=$DATA_DIR incoming_dir=$INCOMING_DIR staged_dir=$STAGED_DIR"
+  echo "sat-updater initialized"
+}
+
+cmd_receive() {
+  local payload_file="$1"
+  local manifest="$2"
+
+  acquire_lock
+  mark_ready
+  write_state "receiving" "direct payload import"
+  phase "download"
+  [[ -f "$payload_file" ]] || die "payload file not found: $payload_file"
+  log_info "received direct payload path=$payload_file bytes=$(file_size "$payload_file") received_at=$(now_utc)"
+
+  write_state "validating" "checking manifest, size, and sha256"
+  phase "verify"
+  validate_payload_against_manifest "$payload_file" "$manifest"
+
+  write_state "staging" "copying validated payload"
+  phase "install"
+  stage_payload "$payload_file" "$manifest"
+}
+
+cmd_receive_chunk() {
+  local update_id="$1"
+  local index="$2"
+  local total="$3"
+  local expected_sha="$4"
+  local chunk_file="$5"
+  local chunk_dir dest actual_sha expected_sha_lc chunk_size received_at
+
+  acquire_lock
+  mark_ready
+  write_state "receiving" "chunk $index/$total for $update_id"
+  phase "download"
+
+  valid_id "$update_id" || die "invalid update id: $update_id"
+  valid_uint "$index" || die "invalid chunk index: $index"
+  valid_uint "$total" || die "invalid chunk total: $total"
+  valid_sha256 "$expected_sha" || die "invalid chunk sha256"
+  [[ -f "$chunk_file" ]] || die "chunk file not found: $chunk_file"
+
+  chunk_size="$(file_size "$chunk_file")"
+  received_at="$(now_utc)"
+  expected_sha_lc="$(printf '%s' "$expected_sha" | tr 'A-F' 'a-f')"
+  log_info "received chunk update_id=$update_id index=$index total=$total bytes=$chunk_size received_at=$received_at path=$chunk_file"
+  actual_sha="$(file_sha256 "$chunk_file")"
+  log_info "chunk sha256 check update_id=$update_id index=$index expected=$expected_sha_lc actual=$actual_sha"
+  [[ "$actual_sha" == "$expected_sha_lc" ]] ||
+    die "chunk sha256 mismatch for index $index"
+
+  chunk_dir="$INCOMING_DIR/chunks/$update_id"
+  mkdir -p "$chunk_dir"
+  printf '%s\n' "$total" > "$chunk_dir/total"
+  dest="$(printf '%s/%06d.part' "$chunk_dir" "$index")"
+  cp "$chunk_file" "$dest.tmp"
+  mv "$dest.tmp" "$dest"
+  {
+    printf 'UPDATE_ID=%s\n' "$update_id"
+    printf 'INDEX=%s\n' "$index"
+    printf 'TOTAL=%s\n' "$total"
+    printf 'SIZE=%s\n' "$chunk_size"
+    printf 'SHA256=%s\n' "$actual_sha"
+    printf 'RECEIVED_AT=%s\n' "$received_at"
+  } > "$dest.meta"
+
+  log_info "stored chunk update_id=$update_id index=$index dest=$dest metadata=$dest.meta"
+  echo "received chunk $index of $total for update $update_id"
+}
+
+cmd_finalize() {
+  local manifest="$1"
+  local update_id total manifest_chunks chunk_dir assembled_dir assembled i part part_size
+
+  acquire_lock
+  mark_ready
+  validate_manifest "$manifest"
+
+  update_id="$(manifest_get UPDATE_ID "$manifest")"
+  manifest_chunks="$(manifest_get CHUNKS "$manifest")"
+  log_info "finalize requested manifest=$manifest update_id=$update_id expected_chunks=${manifest_chunks:-unset}"
+  chunk_dir="$INCOMING_DIR/chunks/$update_id"
+  [[ -d "$chunk_dir" ]] || die "no chunks received for update $update_id"
+
+  total="$(cat "$chunk_dir/total")"
+  [[ -n "$manifest_chunks" ]] && [[ "$total" == "$manifest_chunks" ]] ||
+    die "manifest CHUNKS does not match received total"
+
+  write_state "assembling" "assembling chunks for $update_id"
+  phase "download"
+  assembled_dir="$INCOMING_DIR/assembled/$update_id"
+  mkdir -p "$assembled_dir"
+  assembled="$assembled_dir/payload"
+  : > "$assembled.tmp"
+
+  i=0
+  while [[ "$i" -lt "$total" ]]; do
+    part="$(printf '%s/%06d.part' "$chunk_dir" "$i")"
+    [[ -f "$part" ]] || die "missing chunk $i for update $update_id"
+    part_size="$(file_size "$part")"
+    log_info "assembling chunk update_id=$update_id index=$i bytes=$part_size path=$part"
+    cat "$part" >> "$assembled.tmp"
+    i=$((i + 1))
+  done
+  mv "$assembled.tmp" "$assembled"
+  log_info "assembled payload update_id=$update_id chunks=$total bytes=$(file_size "$assembled") path=$assembled"
+
+  write_state "validating" "checking assembled payload"
+  phase "verify"
+  validate_payload_against_manifest "$assembled" "$manifest"
+
+  write_state "staging" "copying assembled payload"
+  phase "install"
+  stage_payload "$assembled" "$manifest"
+}
+
+cmd_validate() {
+  local ref="${1:-current}"
+  local dir
+
+  acquire_lock
+  mark_ready
+  phase "verify"
+
+  if [[ "$ref" == "current" ]]; then
+    dir="$CURRENT_LINK"
+  else
+    valid_id "$ref" || die "invalid update id: $ref"
+    dir="$STAGED_DIR/$ref"
+  fi
+
+  [[ -d "$dir" ]] || die "staged update not found: $ref"
+  validate_payload_against_manifest "$dir/payload" "$dir/manifest"
+  write_state "staged" "validated $ref"
+  phase "normal"
+  echo "validated staged update: $ref"
+}
+
+cmd_status() {
+  ensure_dirs
+  echo "state_dir=$STATE_DIR"
+  echo "data_dir=$DATA_DIR"
+  echo "incoming_dir=$INCOMING_DIR"
+  echo "staged_current=$CURRENT_LINK"
+  if [[ -f "$STATE_FILE" ]]; then
+    cat "$STATE_FILE"
+  else
+    echo "STATE=unknown"
+  fi
+  if [[ -L "$CURRENT_LINK" || -d "$CURRENT_LINK" ]]; then
+    echo "--- current metadata ---"
+    cat "$CURRENT_LINK/metadata" 2>/dev/null || true
+  fi
+}
+
+cmd_reset() {
+  acquire_lock
+  mark_ready
+  write_state "idle" "manual reset"
+  phase "normal"
+  echo "sat-updater state reset to idle"
+}
+
+main() {
+  local cmd="${1:-}"
+  shift || true
+
+  case "$cmd" in
+    init) cmd_init "$@" ;;
+    receive)
+      [[ "$#" -eq 2 ]] || { usage; exit 2; }
+      cmd_receive "$@"
+      ;;
+    receive-chunk)
+      [[ "$#" -eq 5 ]] || { usage; exit 2; }
+      cmd_receive_chunk "$@"
+      ;;
+    finalize)
+      [[ "$#" -eq 1 ]] || { usage; exit 2; }
+      cmd_finalize "$@"
+      ;;
+    validate)
+      [[ "$#" -le 1 ]] || { usage; exit 2; }
+      cmd_validate "$@"
+      ;;
+    status) cmd_status "$@" ;;
+    reset) cmd_reset "$@" ;;
+    ""|help|--help|-h) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"

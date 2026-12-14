@@ -1,0 +1,7 @@
+# Example libubootenv/fw_printenv configuration.
+#
+# Replace the device, offset, size, and sector size with the actual target
+# environment location. Incorrect values can corrupt boot storage.
+#
+# Device          Offset     Env-size   Sector-size
+/dev/mmcblk0boot0 0x00040000 0x00020000 0x00020000

@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+#
+# First-boot validator for sat-rootfs-ab.
+#
+# This runs after booting a pending A/B rootfs candidate. It verifies that the
+# booted slot from the kernel command line matches the pending slot, optionally
+# runs a health command, then marks the slot good. If rollback-on-fail is
+# enabled, it returns boot selection to the last known-good slot.
+
+set -euo pipefail
+
+DEFAULTS_FILE="${DEFAULTS_FILE:-/etc/default/sat-rootfs-ab}"
+ENV_SAT_ROOTFS_AB_BIN="${SAT_ROOTFS_AB_BIN-}"
+ENV_STATE_DIR="${STATE_DIR-}"
+ENV_BOOT_STATE="${BOOT_STATE-}"
+ENV_BOOT_BACKEND="${BOOT_BACKEND-}"
+ENV_FW_ENV_CONFIG="${FW_ENV_CONFIG-}"
+ENV_FW_PRINTENV="${FW_PRINTENV-}"
+ENV_FW_SETENV="${FW_SETENV-}"
+ENV_CMDLINE_FILE="${CMDLINE_FILE-}"
+ENV_HEALTH_CMD="${HEALTH_CMD-}"
+ENV_ROLLBACK_ON_FAIL="${ROLLBACK_ON_FAIL-}"
+
+if [[ -f "$DEFAULTS_FILE" ]]; then
+  # shellcheck disable=SC1090
+  . "$DEFAULTS_FILE"
+fi
+
+SAT_ROOTFS_AB_BIN="${ENV_SAT_ROOTFS_AB_BIN:-${SAT_ROOTFS_AB_BIN:-sat-rootfs-ab}}"
+STATE_DIR="${ENV_STATE_DIR:-${STATE_DIR:-/var/lib/sat-rootfs-ab}}"
+if [[ -n "$ENV_BOOT_STATE" ]]; then
+  BOOT_STATE="$ENV_BOOT_STATE"
+elif [[ -n "$ENV_STATE_DIR" ]]; then
+  BOOT_STATE="$STATE_DIR/boot-state"
+else
+  BOOT_STATE="${BOOT_STATE:-$STATE_DIR/boot-state}"
+fi
+BOOT_BACKEND="${ENV_BOOT_BACKEND:-${BOOT_BACKEND:-file}}"
+FW_ENV_CONFIG="${ENV_FW_ENV_CONFIG:-${FW_ENV_CONFIG:-}}"
+FW_PRINTENV="${ENV_FW_PRINTENV:-${FW_PRINTENV:-fw_printenv}}"
+FW_SETENV="${ENV_FW_SETENV:-${FW_SETENV:-fw_setenv}}"
+CMDLINE_FILE="${ENV_CMDLINE_FILE:-${CMDLINE_FILE:-/proc/cmdline}}"
+HEALTH_CMD="${ENV_HEALTH_CMD:-${HEALTH_CMD:-}}"
+ROLLBACK_ON_FAIL="${ENV_ROLLBACK_ON_FAIL:-${ROLLBACK_ON_FAIL:-0}}"
+
+log() {
+  printf 'sat-rootfs-ab-firstboot: %s\n' "$*"
+}
+
+tool_args() {
+  printf '%s\0' --state-dir "$STATE_DIR" --boot-state "$BOOT_STATE" --boot-backend "$BOOT_BACKEND"
+  if [[ -n "$FW_ENV_CONFIG" ]]; then
+    printf '%s\0' --fw-env-config "$FW_ENV_CONFIG"
+  fi
+  printf '%s\0' --fw-printenv "$FW_PRINTENV" --fw-setenv "$FW_SETENV"
+}
+
+run_tool() {
+  local args=()
+  while IFS= read -r -d '' arg; do
+    args+=("$arg")
+  done < <(tool_args)
+  "$SAT_ROOTFS_AB_BIN" "$@" "${args[@]}"
+}
+
+status_get() {
+  local key="$1"
+  run_tool status | awk -F= -v key="$key" '$1 == key && !found {sub(/^[^=]*=/, ""); print; found=1} END {exit found ? 0 : 1}'
+}
+
+cmdline_slot() {
+  local cmdline
+  [[ -f "$CMDLINE_FILE" ]] || return 1
+  cmdline="$(cat "$CMDLINE_FILE")"
+  for item in $cmdline; do
+    case "$item" in
+      sat_boot_slot=*)
+        printf '%s\n' "${item#sat_boot_slot=}"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+rollback_if_configured() {
+  local why="$1"
+  log "$why"
+  if [[ "$ROLLBACK_ON_FAIL" == "1" ]]; then
+    log "rollback-on-fail enabled; selecting previous good slot"
+    run_tool rollback
+  fi
+}
+
+main() {
+  local pending_slot boot_slot state
+
+  state="$(status_get STATE || true)"
+  pending_slot="$(status_get PENDING_SLOT || true)"
+
+  if [[ -z "$pending_slot" ]]; then
+    log "no pending slot; nothing to validate"
+    return 0
+  fi
+
+  boot_slot="$(cmdline_slot || true)"
+  if [[ -z "$boot_slot" ]]; then
+    rollback_if_configured "kernel cmdline missing sat_boot_slot while pending_slot=$pending_slot"
+    return 1
+  fi
+  if [[ "$boot_slot" != "$pending_slot" ]]; then
+    rollback_if_configured "booted slot $boot_slot does not match pending slot $pending_slot"
+    return 1
+  fi
+
+  if [[ -n "$HEALTH_CMD" ]]; then
+    log "running health command"
+    if ! sh -c "$HEALTH_CMD"; then
+      rollback_if_configured "health command failed"
+      return 1
+    fi
+  fi
+
+  log "candidate slot $pending_slot validated from state=${state:-unknown}; marking good"
+  run_tool mark-good
+}
+
+main "$@"

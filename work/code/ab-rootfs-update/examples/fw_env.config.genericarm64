@@ -1,0 +1,6 @@
+# libubootenv/fw_printenv configuration for the genericarm64 QEMU image.
+#
+# The matching U-Boot build stores its environment in /boot/uboot.env on the
+# EFI boot partition. Keep these values in sync with qemuarm64-fat-env.cfg.
+
+/boot/uboot.env 0x0000 0x4000

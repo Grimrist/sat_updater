@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+RECEIVER_BIN="${RECEIVER_BIN:-/usr/sbin/sat-net-update-receiver}"
+SENDER_BIN="${SENDER_BIN:-$(dirname "$0")/../host_sat_update_send.py}"
+SAT_UPDATER_BIN="${SAT_UPDATER_BIN:-/usr/sbin/sat-updater}"
+SAT_MANIFEST_VERIFY_BIN="${SAT_MANIFEST_VERIFY_BIN:-sat-manifest-verify}"
+SAT_MANIFEST_SIGN_BIN="${SAT_MANIFEST_SIGN_BIN:-sat-manifest-sign}"
+SAT_MANIFEST_KEYGEN_BIN="${SAT_MANIFEST_KEYGEN_BIN:-sat-manifest-keygen}"
+TMPROOT="${TMPROOT:-/tmp/sat-update-resume.$$}"
+PORT="${PORT:-$((43000 + ($$ % 1000)))}"
+RECEIVER_PID=""
+UPDATE_ID="resume-test"
+CHUNK_SIZE=32
+FIRST_CONTACT_CHUNKS=4
+
+stop_receiver() {
+  if [[ -n "$RECEIVER_PID" ]]; then
+    kill "$RECEIVER_PID" >/dev/null 2>&1 || true
+    wait "$RECEIVER_PID" >/dev/null 2>&1 || true
+    RECEIVER_PID=""
+  fi
+}
+
+cleanup() {
+  stop_receiver
+  rm -rf "$TMPROOT"
+}
+trap cleanup EXIT
+
+mkdir -p \
+  "$TMPROOT/bin" \
+  "$TMPROOT/trusted" \
+  "$TMPROOT/state" \
+  "$TMPROOT/lib" \
+  "$TMPROOT/incoming" \
+  "$TMPROOT/staged" \
+  "$TMPROOT/network"
+ln -s "$SAT_UPDATER_BIN" "$TMPROOT/bin/sat-updater"
+
+"$SAT_MANIFEST_KEYGEN_BIN" \
+  "$TMPROOT/resume.private.pem" "$TMPROOT/trusted/resume-test.pub" >/dev/null
+
+for i in $(seq 1 80); do
+  printf 'resumable-payload-line-%03d\n' "$i"
+done > "$TMPROOT/payload"
+
+start_receiver() {
+  PATH="$TMPROOT/bin:$PATH" \
+  STATE_DIR="$TMPROOT/state" \
+  DATA_DIR="$TMPROOT/lib" \
+  INCOMING_DIR="$TMPROOT/incoming" \
+  STAGED_DIR="$TMPROOT/staged" \
+  SAT_UPDATER_INCOMING_DIR="$TMPROOT/incoming" \
+  SAT_TRUSTED_KEY_DIR="$TMPROOT/trusted" \
+  SAT_MANIFEST_VERIFY_BIN="$SAT_MANIFEST_VERIFY_BIN" \
+    "$RECEIVER_BIN" --port "$PORT" --root "$TMPROOT/network" \
+      >>"$TMPROOT/receiver.log" 2>&1 &
+  RECEIVER_PID=$!
+  sleep 0.2
+}
+
+send_update() {
+  local metrics="$1"
+  local stop_after="${2:-}"
+  local extra_args=()
+  if [[ -n "$stop_after" ]]; then
+    extra_args+=(--stop-after-chunks "$stop_after")
+  fi
+  "$SENDER_BIN" \
+    --payload "$TMPROOT/payload" \
+    --update-id "$UPDATE_ID" \
+    --version 1.0.0 \
+    --key-id resume-test \
+    --signing-key "$TMPROOT/resume.private.pem" \
+    --sign-tool "$SAT_MANIFEST_SIGN_BIN" \
+    --dest 127.0.0.1 \
+    --port "$PORT" \
+    --chunk-size "$CHUNK_SIZE" \
+    --rate-bps 0 \
+    --timeout 1 \
+    --retries 3 \
+    --metrics-json "$metrics" \
+    "${extra_args[@]}" >/dev/null
+}
+
+start_receiver
+
+python3 - "$PORT" <<'PY'
+import hashlib
+import socket
+import sys
+
+port = int(sys.argv[1])
+packet = (
+    "SATUPD/1 STATUS resume-test 0 0 "
+    f"{hashlib.sha256(b'').hexdigest()} 0 "
+).encode("ascii")
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(2.0)
+sock.sendto(packet, ("127.0.0.1", port))
+ack, _ = sock.recvfrom(4096)
+if b" ERR signed manifest authorization required" not in ack:
+    raise SystemExit(f"unexpected unauthorized STATUS ACK: {ack!r}")
+PY
+
+send_update "$TMPROOT/first.json" "$FIRST_CONTACT_CHUNKS"
+
+expected_chunks=$((($(wc -c < "$TMPROOT/payload") + CHUNK_SIZE - 1) / CHUNK_SIZE))
+test -f "$TMPROOT/incoming/chunks/$UPDATE_ID/000002.part"
+
+# Simulate a later contact after the receiver process restarted and one stored
+# chunk was corrupted. The sender must re-hash progress, skip the other three
+# persisted chunks, and transmit the invalid and not-yet-sent chunks.
+stop_receiver
+printf 'corrupted\n' > "$TMPROOT/incoming/chunks/$UPDATE_ID/000002.part"
+start_receiver
+send_update "$TMPROOT/resumed.json"
+
+python3 - "$TMPROOT/first.json" "$TMPROOT/resumed.json" "$expected_chunks" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+first = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+resumed = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+expected = int(sys.argv[3])
+
+assert first["stopped_early"] is True, first
+assert first["chunks_sent"] == 4, first
+assert first["resumed_chunks"] == 0, first
+assert resumed["chunks_sent"] == expected - 3, resumed
+assert resumed["resumed_chunks"] == 3, resumed
+assert resumed["status_queries"] >= 2, resumed
+PY
+
+cmp "$TMPROOT/payload" "$TMPROOT/staged/$UPDATE_ID/payload"
+echo "PASS: interrupted full update resumes after receiver restart and retransmits the corrupt chunk"

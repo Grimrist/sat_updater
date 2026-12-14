@@ -1,0 +1,19 @@
+# Defaults for sat-rootfs-ab-firstboot.service.
+#
+# The file backend is safe for QEMU smoke tests. On a U-Boot target, set:
+#   BOOT_BACKEND=uboot-env
+#   FW_ENV_CONFIG=/etc/fw_env.config
+
+STATE_DIR=/var/lib/sat-rootfs-ab
+BOOT_STATE=/var/lib/sat-rootfs-ab/boot-state
+BOOT_BACKEND=file
+FW_ENV_CONFIG=
+FW_PRINTENV=fw_printenv
+FW_SETENV=fw_setenv
+
+# Optional health command run before mark-good.
+HEALTH_CMD=
+
+# Set to 1 if first-boot validation failure should immediately select the last
+# known-good slot. Leave disabled until OBC/watchdog policy is settled.
+ROLLBACK_ON_FAIL=0

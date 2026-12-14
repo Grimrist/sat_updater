@@ -1,0 +1,13 @@
+# Slot map for the CubeSat genericarm64 U-Boot/QEMU A/B image.
+#
+# The WIC layout is:
+#   1: EFI boot partition
+#   2: swap
+#   3: rootfs A
+#   4: rootfs B
+
+SLOT_A=/dev/vda3
+SLOT_B=/dev/vda4
+SLOT_A_ROOT=/dev/vda3
+SLOT_B_ROOT=/dev/vda4
+INITIAL_ACTIVE_SLOT=A

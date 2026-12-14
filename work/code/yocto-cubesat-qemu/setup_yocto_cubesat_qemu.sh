@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+#
+# Prepare a minimal Yocto/QEMU workspace for CubeSat payload-computer testing.
+#
+# This script creates or reuses a Poky checkout, adds the local meta-cubesat
+# layer, and writes a QEMU-focused local.conf.
+#
+# Default machine is qemux86-64 for fast KVM-enabled iteration. For a more
+# ARM-like embedded target, run with MACHINE=qemuarm64.
+#
+# Usage:
+#   cd work/code/yocto-cubesat-qemu
+#   ./setup_yocto_cubesat_qemu.sh
+#   source poky/oe-init-build-env build-cubesat
+#   bitbake cubesat-minimal-image
+#   runqemu qemux86-64 cubesat-minimal-image nographic slirp
+
+set -euo pipefail
+
+YOCTO_BRANCH="${YOCTO_BRANCH:-scarthgap}"
+MACHINE="${MACHINE:-qemux86-64}"
+DISTRO="${DISTRO:-cubesat-qemu}"
+POKY_URL="${POKY_URL:-https://git.yoctoproject.org/poky}"
+META_OPENEMBEDDED_URL="${META_OPENEMBEDDED_URL:-https://git.openembedded.org/meta-openembedded}"
+META_VIRTUALIZATION_URL="${META_VIRTUALIZATION_URL:-https://git.yoctoproject.org/meta-virtualization}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+POKY_DIR="${POKY_DIR:-$SCRIPT_DIR/poky}"
+META_OPENEMBEDDED_DIR="${META_OPENEMBEDDED_DIR:-$SCRIPT_DIR/meta-openembedded}"
+META_VIRTUALIZATION_DIR="${META_VIRTUALIZATION_DIR:-$SCRIPT_DIR/meta-virtualization}"
+BUILD_DIR="${BUILD_DIR:-$SCRIPT_DIR/build-cubesat}"
+LAYER_DIR="$SCRIPT_DIR/meta-cubesat"
+
+if [[ ! -d "$POKY_DIR/.git" ]]; then
+  echo "Cloning poky branch $YOCTO_BRANCH into $POKY_DIR"
+  git clone --branch "$YOCTO_BRANCH" "$POKY_URL" "$POKY_DIR"
+else
+  echo "Using existing poky checkout at $POKY_DIR"
+fi
+
+if [[ ! -d "$META_OPENEMBEDDED_DIR/.git" ]]; then
+  echo "Cloning meta-openembedded branch $YOCTO_BRANCH into $META_OPENEMBEDDED_DIR"
+  git clone --branch "$YOCTO_BRANCH" "$META_OPENEMBEDDED_URL" "$META_OPENEMBEDDED_DIR"
+else
+  echo "Using existing meta-openembedded checkout at $META_OPENEMBEDDED_DIR"
+fi
+
+if [[ ! -d "$META_VIRTUALIZATION_DIR/.git" ]]; then
+  echo "Cloning meta-virtualization branch $YOCTO_BRANCH into $META_VIRTUALIZATION_DIR"
+  git clone --branch "$YOCTO_BRANCH" "$META_VIRTUALIZATION_URL" "$META_VIRTUALIZATION_DIR"
+else
+  echo "Using existing meta-virtualization checkout at $META_VIRTUALIZATION_DIR"
+fi
+
+# Yocto's environment script intentionally probes unset variables. Keep this
+# wrapper strict everywhere else, but relax nounset while sourcing Yocto.
+set +u
+# shellcheck source=/dev/null
+source "$POKY_DIR/oe-init-build-env" "$BUILD_DIR" >/dev/null
+set -u
+
+cat > "$BUILD_DIR/conf/bblayers.conf" <<EOF
+# POKY_BBLAYERS_CONF_VERSION is increased each time build/conf/bblayers.conf
+# changes incompatibly.
+POKY_BBLAYERS_CONF_VERSION = "2"
+
+BBPATH = "\${TOPDIR}"
+BBFILES ?= ""
+
+BBLAYERS ?= " \\
+  $POKY_DIR/meta \\
+  $POKY_DIR/meta-poky \\
+  $POKY_DIR/meta-yocto-bsp \\
+  $META_OPENEMBEDDED_DIR/meta-oe \\
+  $META_OPENEMBEDDED_DIR/meta-filesystems \\
+  $META_OPENEMBEDDED_DIR/meta-networking \\
+  $META_OPENEMBEDDED_DIR/meta-python \\
+  $META_VIRTUALIZATION_DIR \\
+  $LAYER_DIR \\
+  "
+EOF
+
+if [[ "$MACHINE" == "genericarm64" ]]; then
+  IMAGE_FSTYPES_VALUE="wic"
+else
+  IMAGE_FSTYPES_VALUE="ext4 wic.qcow2"
+fi
+
+cat > "$BUILD_DIR/conf/local.conf" <<EOF
+MACHINE = "$MACHINE"
+DISTRO = "$DISTRO"
+
+# Keep the image small and deterministic enough for protocol/watchdog testing.
+PACKAGE_CLASSES = "package_ipk"
+EXTRA_IMAGE_FEATURES = "ssh-server-dropbear"
+IMAGE_FSTYPES = "$IMAGE_FSTYPES_VALUE"
+IMAGE_ROOTFS_EXTRA_SPACE = "65536"
+
+# Useful when doing QEMU image iterations.
+CONF_VERSION = "2"
+BB_NUMBER_THREADS ?= "\${@oe.utils.cpu_count()}"
+PARALLEL_MAKE ?= "-j \${@oe.utils.cpu_count()}"
+
+# Use shared-state mirrors when available to avoid rebuilding the world.
+BB_HASHSERVE_UPSTREAM = "wss://hashserv.yoctoproject.org/ws"
+SSTATE_MIRRORS ?= "file://.* http://sstate.yoctoproject.org/all/PATH;downloadfilename=PATH"
+BB_HASHSERVE = "auto"
+BB_SIGNATURE_HANDLER = "OEEquivHash"
+
+# The native QEMU configure step can otherwise auto-detect gtk-vnc from a
+# rolling host distribution and mix host GDK/GLib libraries with Yocto's
+# recipe sysroot. This project launches QEMU with nographic, so VNC is neither
+# required at build time nor used by the test bench.
+EXTRA_OECONF:append:pn-qemu-system-native = " --disable-vnc"
+
+# Lab convenience only. Remove these for any mission-like security test.
+EXTRA_IMAGE_FEATURES += "empty-root-password allow-empty-password allow-root-login"
+
+# Required by meta-virtualization and Podman container runtime recipes.
+DISTRO_FEATURES:append = " virtualization"
+
+# QEMU user-mode networking. Forward host UDP 40500 to the guest full-payload
+# receiver and UDP 40501 to the guest differential-bundle receiver, while
+# keeping the existing SSH/telnet convenience forwards.
+QB_SLIRP_OPT = "-netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2323-:23,hostfwd=udp:127.0.0.1:40500-:40500,hostfwd=udp:127.0.0.1:40501-:40501,tftp=\${DEPLOY_DIR_IMAGE}"
+EOF
+
+cat > "$BUILD_DIR/conf/auto.conf" <<EOF
+# Generated by setup_yocto_cubesat_qemu.sh
+# Override these from the environment before running the setup script:
+#   YOCTO_BRANCH=scarthgap MACHINE=qemuarm64 ./setup_yocto_cubesat_qemu.sh
+EOF
+
+cat <<EOF
+
+Yocto CubeSat/QEMU workspace is ready.
+
+Next:
+  cd "$SCRIPT_DIR"
+  source poky/oe-init-build-env "$BUILD_DIR"
+  bitbake cubesat-minimal-image
+  runqemu $MACHINE cubesat-minimal-image nographic slirp
+
+For U-Boot A/B rootfs testing:
+  MACHINE=genericarm64 BUILD_DIR="$SCRIPT_DIR/build-cubesat-genericarm64" ./setup_yocto_cubesat_qemu.sh
+
+EOF

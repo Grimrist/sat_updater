@@ -1,0 +1,35 @@
+# Editors and caches
+*~
+*.swp
+*.swo
+__pycache__/
+*.py[cod]
+
+# Native and component build output
+build/
+*.o
+*.a
+*.so
+*.out
+
+# Generated test material and credentials
+work/local-artifacts/
+*.private.pem
+*.key
+
+# Yocto checkouts and generated state
+work/code/yocto-cubesat-qemu/poky/
+work/code/yocto-cubesat-qemu/meta-openembedded/
+work/code/yocto-cubesat-qemu/meta-virtualization/
+work/code/yocto-cubesat-qemu/build-cubesat/
+work/code/yocto-cubesat-qemu/build-cubesat-*/
+work/code/yocto-cubesat-qemu/downloads/
+work/code/yocto-cubesat-qemu/sstate-cache/
+work/code/yocto-cubesat-qemu/tmp/
+
+# Images and runtime disks
+*.qcow2
+*.wic
+*.ext4
+*.tar.bz2
+*.spdx.tar.zst

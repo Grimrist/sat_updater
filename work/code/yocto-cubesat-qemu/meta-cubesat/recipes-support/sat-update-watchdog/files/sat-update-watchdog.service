@@ -1,0 +1,13 @@
+[Unit]
+Description=Satellite Update Watchdog Gate
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/sat-update-watchdog --state-dir /run/sat-update --timeout 45 --interval 10
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=sat-update
+
+[Install]
+WantedBy=multi-user.target

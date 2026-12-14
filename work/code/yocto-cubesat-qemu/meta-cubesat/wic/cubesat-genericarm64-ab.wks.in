@@ -1,0 +1,14 @@
+# short-description: CubeSat genericarm64 image with U-Boot A/B rootfs slots
+# long-description: Creates a QEMU ARM64 disk with an EFI boot partition,
+# swap, and two ext4 rootfs partitions. U-Boot boots rootfs A or B according to
+# the sat-rootfs-ab environment.
+
+part /boot --source bootimg-efi --sourceparams="loader=${EFI_PROVIDER},initrd=${INITRAMFS_IMAGE}-${MACHINE}.${INITRAMFS_FSTYPES}" --label boot --active --align 1024 --use-uuid
+
+part swap --size 44 --label swap --fstype=swap --use-uuid
+
+part / --source rootfs --fstype=ext4 --label rootfs-a --part-name rootfs-a --align 1024 --use-uuid
+
+part --source rootfs --fstype=ext4 --label rootfs-b --part-name rootfs-b --align 1024 --use-uuid
+
+bootloader --ptable gpt --timeout=5 --append="root=/dev/vda3 rootwait rootfstype=ext4"
